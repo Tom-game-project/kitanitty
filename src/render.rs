@@ -1,5 +1,5 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::grid::{Color, Grid};
+use crate::grid::Grid;
 use std::{
     collections::HashMap,
     ffi::{CStr, CString, c_char, c_int, c_void},
@@ -26,6 +26,8 @@ unsafe extern "C" {
     fn SDL_PollEvent(event: *mut u8) -> c_int;
     fn SDL_GetError() -> *const c_char;
     fn SDL_StartTextInput();
+    fn SDL_GetModState() -> c_int;
+    fn SDL_GetMouseState(x: *mut i32, y: *mut i32) -> u32;
 }
 #[cfg_attr(target_os = "linux", link(name = "GL"))]
 #[cfg_attr(target_os = "macos", link(name = "OpenGL", kind = "framework"))]
@@ -148,6 +150,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn FT_Done_Face(face: *mut FtFace) -> c_int;
     fn FT_Set_Pixel_Sizes(face: *mut FtFace, width: u32, height: u32) -> c_int;
+    fn FT_Get_Char_Index(face: *mut FtFace, code: usize) -> u32;
     fn FT_Load_Char(face: *mut FtFace, code: usize, flags: c_int) -> c_int;
 }
 
@@ -160,7 +163,29 @@ struct Glyph {
     left: f32,
     top: f32,
 }
+fn clipboard_key(key: i32, mods: u16) -> Option<Event> {
+    let shift = mods & 3 != 0;
+    let ctrl = mods & 0xc0 != 0;
+    let alt = mods & 0x300 != 0;
+    let gui = mods & 0xc00 != 0;
+    if alt
+        || if cfg!(target_os = "macos") {
+            !gui || ctrl || shift
+        } else {
+            !ctrl || !shift || gui
+        }
+    {
+        return None;
+    }
+    match key {
+        99 => Some(Event::Copy),
+        118 => Some(Event::Paste),
+        _ => None,
+    }
+}
 pub enum Event {
+    Copy,
+    Paste,
     Quit,
     Resize(i32, i32),
     Input(Vec<u8>),
@@ -168,15 +193,19 @@ pub enum Event {
     Mouse {
         x: i32,
         y: i32,
-        button: u8,
+        code: u8,
         down: bool,
+        shift: bool,
     },
 }
 pub struct Renderer {
+    pub selection: crate::clipboard::Selection,
     window: *mut c_void,
     context: *mut c_void,
     library: *mut c_void,
     face: *mut FtFace,
+    fallbacks: Vec<*mut FtFace>,
+    images: HashMap<u64, u32>,
     texture: u32,
     glyphs: HashMap<char, Glyph>,
     atlas_x: i32,
@@ -186,6 +215,34 @@ pub struct Renderer {
     pub height: i32,
     pub cell_w: i32,
     pub cell_h: i32,
+}
+// Left, right, up and down arms extend exactly to the cell boundaries.
+fn lines(text: &str) -> Option<u8> {
+    Some(match text {
+        "─" => 3,
+        "╭" => 10,
+        "╮" => 9,
+        "╰" => 6,
+        "╯" => 5,
+        "█" => 16,
+        "▀" => 17,
+        "▄" => 18,
+        "▌" => 19,
+        "▐" => 20,
+        "\u{e0b0}" => 21,
+        "\u{e0b2}" => 22,
+        "│" => 12,
+        "┌" => 10,
+        "┐" => 9,
+        "└" => 6,
+        "┘" => 5,
+        "├" => 14,
+        "┤" => 13,
+        "┬" => 11,
+        "┴" => 7,
+        "┼" => 15,
+        _ => return None,
+    })
 }
 impl Renderer {
     pub fn new() -> Result<Self, String> {
@@ -221,7 +278,15 @@ impl Renderer {
                 if cfg!(target_os = "macos") {
                     "/System/Library/Fonts/Menlo.ttc".into()
                 } else {
-                    "/usr/share/fonts/noto/NotoSansMono-Regular.ttf".into()
+                    [
+                        "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+                        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+                    ]
+                    .into_iter()
+                    .find(|path| std::path::Path::new(path).is_file())
+                    .unwrap_or("/usr/share/fonts/noto/NotoSansMono-Regular.ttf")
+                    .into()
                 }
             });
             let path = CString::new(path).map_err(|e| e.to_string())?;
@@ -230,6 +295,32 @@ impl Renderer {
                 return Err(format!("cannot load font: {}", path.to_string_lossy()));
             }
             FT_Set_Pixel_Sizes(face, 0, 16);
+            let mut fallbacks = Vec::new();
+            let paths = if cfg!(target_os = "macos") {
+                &[
+                    "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+                    "/System/Library/Fonts/Apple Symbols.ttf",
+                ][..]
+            } else {
+                &[
+                    "/usr/share/fonts/OTF/ipag.ttf",
+                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                    "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
+                    "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+                ][..]
+            };
+            for file in paths {
+                let name = CString::new(*file).unwrap();
+                let mut fallback = ptr::null_mut();
+                if FT_New_Face(library, name.as_ptr(), 0, &mut fallback) == 0 {
+                    if FT_Set_Pixel_Sizes(fallback, 0, 16) == 0 {
+                        fallbacks.push(fallback)
+                    } else {
+                        FT_Done_Face(fallback);
+                    }
+                }
+            }
             let mut texture = 0;
             glGenTextures(1, &mut texture);
             glBindTexture(0x0de1, texture);
@@ -254,6 +345,9 @@ impl Renderer {
                 context,
                 library,
                 face,
+                selection: Default::default(),
+                fallbacks,
+                images: HashMap::new(),
                 texture,
                 glyphs: HashMap::new(),
                 atlas_x: 0,
@@ -261,8 +355,8 @@ impl Renderer {
                 atlas_row_h: 0,
                 width,
                 height,
-                cell_w: 10,
-                cell_h: 20,
+                cell_w: crate::graphics::CW as i32,
+                cell_h: crate::graphics::CH as i32,
             })
         }
     }
@@ -289,15 +383,54 @@ impl Renderer {
                     }
                     0x401 | 0x402 => {
                         out.push(Event::Mouse {
+                            shift: SDL_GetModState() & 3 != 0,
                             x: i32::from_ne_bytes(bytes[20..24].try_into().unwrap()),
                             y: i32::from_ne_bytes(bytes[24..28].try_into().unwrap()),
-                            button: bytes[16],
+                            code: match bytes[16] {
+                                1..=3 => bytes[16] - 1,
+                                _ => continue,
+                            },
                             down: kind == 0x401,
                         });
+                    }
+                    0x400 => {
+                        let buttons = u32::from_ne_bytes(bytes[16..20].try_into().unwrap());
+                        out.push(Event::Mouse {
+                            shift: SDL_GetModState() & 3 != 0,
+                            x: i32::from_ne_bytes(bytes[20..24].try_into().unwrap()),
+                            y: i32::from_ne_bytes(bytes[24..28].try_into().unwrap()),
+                            code: 32 + (buttons & 7).trailing_zeros().min(3) as u8,
+                            down: true,
+                        });
+                    }
+                    0x403 => {
+                        let mut x = 0;
+                        let mut y = 0;
+                        SDL_GetMouseState(&mut x, &mut y);
+                        let wheel = i32::from_ne_bytes(bytes[20..24].try_into().unwrap());
+                        if wheel != 0 {
+                            out.push(Event::Mouse {
+                                shift: SDL_GetModState() & 3 != 0,
+                                x,
+                                y,
+                                code: if wheel > 0 { 64 } else { 65 },
+                                down: true,
+                            })
+                        }
                     }
                     0x300 => {
                         let key = i32::from_ne_bytes(bytes[20..24].try_into().unwrap());
                         let modifiers = u16::from_ne_bytes(bytes[24..26].try_into().unwrap());
+                        if let Some(action) = clipboard_key(key, modifiers) {
+                            if bytes[13] == 0 {
+                                out.push(action)
+                            }
+                            continue;
+                        }
+                        if modifiers & 0x00c0 != 0 && key == 92 {
+                            out.push(Event::Input(vec![28]));
+                            continue;
+                        }
                         if modifiers & 0x00c0 != 0 && (b'a' as i32..=b'z' as i32).contains(&key) {
                             out.push(Event::Input(vec![(key as u8 - b'a') + 1]));
                             continue;
@@ -318,6 +451,12 @@ impl Renderer {
                             8 => b"\x7f",
                             9 => b"\t",
                             27 => b"\x1b",
+                            127 => b"\x1b[3~",
+                            1073741897 => b"\x1b[2~",
+                            1073741898 => b"\x1b[H",
+                            1073741901 => b"\x1b[F",
+                            1073741899 => b"\x1b[5~",
+                            1073741902 => b"\x1b[6~",
                             _ => b"",
                         };
                         if !seq.is_empty() {
@@ -336,14 +475,24 @@ impl Renderer {
         }
         // SAFETY: face is valid, and FreeType owns bitmap data until the next glyph load.
         unsafe {
-            if FT_Load_Char(self.face, ch as usize, 4) != 0 {
+            let face = std::iter::once(self.face)
+                .chain(self.fallbacks.iter().copied())
+                .find(|&face| FT_Get_Char_Index(face, ch as usize) != 0)
+                .unwrap_or(self.face);
+            if FT_Load_Char(face, ch as usize, 4 | 8) != 0 {
                 return None;
             }
-            let slot = &*(*self.face).glyph;
+            let slot = &*(*face).glyph;
             let bitmap = &slot.bitmap;
             let w = bitmap.width as i32;
             let h = bitmap.rows as i32;
-            if w == 0 || h == 0 {
+            if w == 0
+                || h == 0
+                || bitmap.pixel_mode != 2
+                || bitmap.pitch.unsigned_abs() < bitmap.width
+                || w >= 1024
+                || h >= 1024
+            {
                 return None;
             }
             if self.atlas_x + w + 1 >= 1024 {
@@ -389,7 +538,61 @@ impl Renderer {
             Some(glyph)
         }
     }
+    fn draw_images(&mut self, grid: &Grid) {
+        // SAFETY: this thread owns the current context. Image::new validates RGBA lengths.
+        unsafe {
+            self.images.retain(|key, t| {
+                if grid.images.iter().any(|p| p.image.key == *key) {
+                    true
+                } else {
+                    glDeleteTextures(1, t);
+                    false
+                }
+            });
+            glEnable(0x0de1);
+            glColor4ub(255, 255, 255, 255);
+            for p in &grid.images {
+                let im = &p.image;
+                let tex = self.images.entry(im.key).or_insert_with(|| {
+                    let mut t = 0;
+                    glGenTextures(1, &mut t);
+                    glBindTexture(0x0de1, t);
+                    for param in [0x2800, 0x2801] {
+                        glTexParameteri(0x0de1, param, 0x2600)
+                    }
+                    glTexImage2D(
+                        0x0de1,
+                        0,
+                        0x1908,
+                        im.w as i32,
+                        im.h as i32,
+                        0,
+                        0x1908,
+                        0x1401,
+                        im.rgba.as_ptr().cast(),
+                    );
+                    t
+                });
+                glBindTexture(0x0de1, *tex);
+                glBegin(7);
+                for (u, v) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
+                    glTexCoord2f(u, v);
+                    glVertex2f(
+                        (p.x * self.cell_w) as f32 + u * p.w as f32,
+                        (p.y * self.cell_h) as f32 + v * p.h as f32,
+                    );
+                }
+                glEnd();
+            }
+            glDisable(0x0de1);
+        }
+    }
     pub fn draw(&mut self, grid: &Grid) {
+        self.paint(grid);
+        // SAFETY: this renderer owns the SDL window and current GL context.
+        unsafe { SDL_GL_SwapWindow(self.window) }
+    }
+    fn paint(&mut self, grid: &Grid) {
         // SAFETY: valid current GL context on this thread.
         unsafe {
             glViewport(0, 0, self.width, self.height);
@@ -398,19 +601,14 @@ impl Renderer {
             glOrtho(0.0, self.width as f64, self.height as f64, 0.0, -1.0, 1.0);
             glMatrixMode(0x1700);
             glLoadIdentity();
-            glClearColor(0.06, 0.07, 0.09, 1.0);
+            glClearColor(16. / 255., 18. / 255., 23. / 255., 1.);
             glClear(0x4000);
             glDisable(0x0de1);
             glBegin(7);
             for (y, row) in grid.cells.iter().enumerate() {
                 for (x, cell) in row.iter().enumerate() {
-                    let color = if cell.style.inverse {
-                        cell.style.fg
-                    } else {
-                        cell.style.bg
-                    };
-                    if color != Color::Default {
-                        let (r, g, b) = rgb(color, false);
+                    if cell.style.inverse || cell.style.bg != crate::grid::Color::Default {
+                        let (r, g, b) = cell.style.colors().1;
                         glColor4ub(r, g, b, 255);
                         quad(
                             x as f32 * self.cell_w as f32,
@@ -424,6 +622,9 @@ impl Renderer {
             glEnd();
             for row in &grid.cells {
                 for cell in row {
+                    if lines(cell.text.as_str()).is_some() || cell.text.as_str() == " " {
+                        continue;
+                    }
                     for ch in cell.text.chars() {
                         self.glyph(ch);
                     }
@@ -437,20 +638,18 @@ impl Renderer {
                     if cell.width == 0 {
                         continue;
                     }
-                    let color = if cell.style.inverse {
-                        cell.style.bg
-                    } else {
-                        cell.style.fg
-                    };
-                    let (r, g, b) = rgb(color, true);
+                    let (r, g, b) = cell.style.colors().0;
                     glColor4ub(r, g, b, 255);
+                    if lines(cell.text.as_str()).is_some() || cell.text.as_str() == " " {
+                        continue;
+                    }
                     for ch in cell.text.chars() {
                         if let Some(&glyph) = self.glyphs.get(&ch) {
                             let px = x as f32 * self.cell_w as f32 + glyph.left;
                             let py = y as f32 * self.cell_h as f32 + 16.0 - glyph.top;
-                            textured_quad(px, py, glyph);
+                            textured_quad(px, py, glyph, cell.style.italic);
                             if cell.style.bold {
-                                textured_quad(px + 1.0, py, glyph);
+                                textured_quad(px + 1.0, py, glyph, cell.style.italic);
                             }
                         }
                     }
@@ -461,78 +660,94 @@ impl Renderer {
             glBegin(7);
             for (y, row) in grid.cells.iter().enumerate() {
                 for (x, cell) in row.iter().enumerate() {
-                    if cell.style.underline {
-                        let color = if cell.style.inverse {
-                            cell.style.bg
-                        } else {
-                            cell.style.fg
-                        };
-                        let (r, g, b) = rgb(color, true);
+                    let (r, g, b) = cell.style.colors().0;
+                    let px = (x as i32 * self.cell_w) as f32;
+                    let py = (y as i32 * self.cell_h) as f32;
+                    let w = self.cell_w as f32;
+                    let h = self.cell_h as f32;
+                    if cell.style.underline || cell.style.strike {
                         glColor4ub(r, g, b, 255);
-                        quad(
-                            x as f32 * self.cell_w as f32,
-                            (y as f32 + 1.0) * self.cell_h as f32 - 3.0,
-                            self.cell_w as f32,
-                            1.0,
-                        );
+                        if cell.style.underline {
+                            quad(px, py + h - 3., w, 1.)
+                        }
+                        if cell.style.strike {
+                            quad(px, py + h / 2., w, 1.)
+                        }
+                    }
+                    if let Some(mask) = lines(cell.text.as_str()) {
+                        glColor4ub(r, g, b, 255);
+                        let cx = px + w / 2.;
+                        let cy = py + h / 2.;
+                        match mask {
+                            16 => quad(px, py, w, h),
+                            17 => quad(px, py, w, h / 2.),
+                            18 => quad(px, cy, w, h / 2.),
+                            19 => quad(px, py, w / 2., h),
+                            20 => quad(cx, py, w / 2., h),
+                            21 | 22 => {
+                                let (a, b) = if mask == 21 {
+                                    (px, px + w)
+                                } else {
+                                    (px + w, px)
+                                };
+                                glVertex2f(a, py);
+                                glVertex2f(b, cy);
+                                glVertex2f(b, cy);
+                                glVertex2f(a, py + h);
+                            }
+                            _ => {}
+                        }
+                        if mask >= 16 {
+                            continue;
+                        }
+                        if mask & 1 != 0 {
+                            quad(px, cy, w / 2. + 1., 1.)
+                        }
+                        if mask & 2 != 0 {
+                            quad(cx, cy, w / 2., 1.)
+                        }
+                        if mask & 4 != 0 {
+                            quad(cx, py, 1., h / 2. + 1.)
+                        }
+                        if mask & 8 != 0 {
+                            quad(cx, cy, 1., h / 2.)
+                        }
                     }
                 }
             }
             glEnd();
             if grid.cursor_visible {
-                glColor4ub(230, 230, 230, 255);
+                let x = (grid.cursor_x as i32 * self.cell_w) as f32;
+                let y = (grid.cursor_y as i32 * self.cell_h) as f32;
+                let w = self.cell_w as f32;
+                let h = self.cell_h as f32;
                 glBegin(7);
-                quad(
-                    grid.cursor_x as f32 * self.cell_w as f32,
-                    (grid.cursor_y as f32 + 1.0) * self.cell_h as f32 - 2.0,
-                    self.cell_w as f32,
-                    2.0,
-                );
+                glColor4ub(230, 230, 230, 255);
+                match grid.cursor_shape {
+                    3 | 4 => quad(x, y + h - 2., w, 2.),
+                    5 | 6 => quad(x, y, 2., h),
+                    _ => {
+                        glColor4ub(180, 195, 235, 150);
+                        quad(x, y, w, h)
+                    }
+                }
                 glEnd();
             }
-            SDL_GL_SwapWindow(self.window);
-        }
-    }
-}
-fn rgb(color: Color, foreground: bool) -> (u8, u8, u8) {
-    match color {
-        Color::Default => {
-            if foreground {
-                (220, 220, 220)
-            } else {
-                (16, 18, 23)
+            self.draw_images(grid);
+            glDisable(0x0de1);
+            glColor4ub(83, 151, 235, 105);
+            glBegin(7);
+            for y in 0..grid.rows {
+                if let Some(range) = self.selection.range(grid, y) {
+                    quad(
+                        range.start as f32 * self.cell_w as f32,
+                        y as f32 * self.cell_h as f32,
+                        range.len() as f32 * self.cell_w as f32,
+                        self.cell_h as f32,
+                    );
+                }
             }
-        }
-        Color::Rgb(r, g, b) => (r, g, b),
-        Color::Indexed(n) => {
-            const BASIC: [(u8, u8, u8); 16] = [
-                (0, 0, 0),
-                (205, 49, 49),
-                (13, 188, 121),
-                (229, 229, 16),
-                (36, 114, 200),
-                (188, 63, 188),
-                (17, 168, 205),
-                (229, 229, 229),
-                (102, 102, 102),
-                (241, 76, 76),
-                (35, 209, 139),
-                (245, 245, 67),
-                (59, 142, 234),
-                (214, 112, 214),
-                (41, 184, 219),
-                (255, 255, 255),
-            ];
-            if n < 16 {
-                BASIC[n as usize]
-            } else if n < 232 {
-                let k = n - 16;
-                let v = |c: u8| if c == 0 { 0 } else { 55 + 40 * c };
-                (v(k / 36), v(k / 6 % 6), v(k % 6))
-            } else {
-                let v = 8 + 10 * (n - 232);
-                (v, v, v)
-            }
+            glEnd();
         }
     }
 }
@@ -544,16 +759,17 @@ unsafe fn quad(x: f32, y: f32, w: f32, h: f32) {
         glVertex2f(x, y + h);
     }
 }
-unsafe fn textured_quad(x: f32, y: f32, g: Glyph) {
+unsafe fn textured_quad(x: f32, y: f32, g: Glyph, italic: bool) {
+    let slant = if italic { g.h * 0.18 } else { 0. };
     unsafe {
         let s = g.x / 1024.0;
         let t = g.y / 1024.0;
         let u = (g.x + g.w) / 1024.0;
         let v = (g.y + g.h) / 1024.0;
         glTexCoord2f(s, t);
-        glVertex2f(x, y);
+        glVertex2f(x + slant, y);
         glTexCoord2f(u, t);
-        glVertex2f(x + g.w, y);
+        glVertex2f(x + slant + g.w, y);
         glTexCoord2f(u, v);
         glVertex2f(x + g.w, y + g.h);
         glTexCoord2f(s, v);
@@ -570,7 +786,13 @@ unsafe fn error() -> String {
 impl Drop for Renderer {
     fn drop(&mut self) {
         unsafe {
+            for t in self.images.values() {
+                glDeleteTextures(1, t)
+            }
             glDeleteTextures(1, &self.texture);
+            for &face in &self.fallbacks {
+                FT_Done_Face(face);
+            }
             FT_Done_Face(self.face);
             FT_Done_FreeType(self.library);
             SDL_GL_DeleteContext(self.context);
@@ -578,4 +800,198 @@ impl Drop for Renderer {
             SDL_Quit();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Requires SDL offscreen GL, SHELL=/bin/sh and TUILAND_BIN_DIR"]
+fn tuiland_smoke() {
+    use std::time::{Duration, Instant};
+    unsafe extern "C" {
+        fn glReadPixels(
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            format: u32,
+            ty: u32,
+            data: *mut std::ffi::c_void,
+        );
+    }
+    assert_eq!(std::env::var("SHELL").unwrap(), "/bin/sh");
+    let mut renderer = Renderer::new().unwrap();
+    for mode in ["kitty-direct", "sixel"] {
+        let pty = crate::pty::Pty::spawn(96, 30).unwrap();
+        let mut term = crate::terminal::Terminal::new(96, 30, 0);
+        let cmd = if std::env::var_os("TUILAND_DRIVER").is_some() {
+            format!("exec \"$TUILAND_DRIVER\" {mode}\n")
+        } else {
+            format!(
+                "exec \"$TUILAND_BIN_DIR/tuiland\" --no-gpu -p {mode} \"$TUILAND_BIN_DIR/examples/simple_shm\"\n"
+            )
+        };
+        pty.write_all(cmd.as_bytes()).unwrap();
+        let mut buf = [0; 65536];
+        let mut frames = 0;
+        let mut last = 0;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(8) {
+            let mut poll = libc::pollfd {
+                fd: pty.master,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll and read use the live master and an initialized buffer.
+            let len = unsafe {
+                if libc::poll(&mut poll, 1, 500) <= 0 {
+                    continue;
+                }
+                libc::read(pty.master, buf.as_mut_ptr().cast(), buf.len())
+            };
+            if len <= 0 {
+                break;
+            }
+            let mut replies = vec![];
+            term.feed(&buf[..len as usize], &mut replies);
+            assert!(replies.is_empty());
+            if term.synchronized || term.grid.images.is_empty() {
+                continue;
+            }
+            let key = term.grid.images.last().unwrap().image.key;
+            if key == last {
+                continue;
+            }
+            last = key;
+            renderer.paint(&term.grid);
+            let sample = |x| {
+                let mut pixel = [0u8; 4];
+                // SAFETY: one RGBA8 pixel fits exactly in the destination.
+                unsafe { glReadPixels(x, 300, 1, 1, 0x1908, 0x1401, pixel.as_mut_ptr().cast()) }
+                pixel
+            };
+            if sample(160)[0].abs_diff(sample(640)[0]) > 60 {
+                frames += 1;
+            }
+            if frames >= 3 {
+                pty.write_all(&[28]).unwrap();
+                break;
+            }
+        }
+        assert_eq!(
+            frames,
+            3,
+            "{mode}: {:?}",
+            term.grid
+                .cells
+                .iter()
+                .map(|row| row.iter().map(|c| c.text.as_str()).collect::<String>())
+                .collect::<Vec<_>>()
+        );
+        term.grid.images.clear();
+        renderer.draw(&term.grid);
+        assert!(renderer.images.is_empty());
+    }
+}
+#[cfg(test)]
+#[test]
+#[ignore = "Requires Vim, Neovim, SDL offscreen GL and SHELL=/bin/sh"]
+fn editor_smoke() {
+    use std::time::{Duration, Instant};
+    assert_eq!(std::env::var("SHELL").unwrap(), "/bin/sh");
+    let mut renderer = Renderer::new().unwrap();
+    for cmd in ["vim -Nu NONE -n -i NONE", "nvim --clean -n -i NONE"] {
+        let pty = crate::pty::Pty::spawn(80, 24).unwrap();
+        let mut term = crate::terminal::Terminal::new(80, 24, 0);
+        let mut buf = [0; 65536];
+        pty.write_all(
+            format!("exec {cmd} -c 'call setline(1, \"KITA-EDITOR\")' -c vsplit\n").as_bytes(),
+        )
+        .unwrap();
+        let start = Instant::now();
+        let mut split = false;
+        let mut edited = false;
+        let mut exited = false;
+        while start.elapsed() < Duration::from_secs(5) {
+            let mut poll = libc::pollfd {
+                fd: pty.master,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll and read use the live master and initialized buffer.
+            let n = unsafe {
+                if libc::poll(&mut poll, 1, 200) <= 0 {
+                    continue;
+                }
+                libc::read(pty.master, buf.as_mut_ptr().cast(), buf.len())
+            };
+            if n <= 0 {
+                break;
+            }
+            let mut replies = vec![];
+            term.feed(&buf[..n as usize], &mut replies);
+            pty.write_all(&replies).unwrap();
+            if term.synchronized || !term.grid.cursor_visible {
+                continue;
+            }
+            let line = term.grid.cells[0]
+                .iter()
+                .map(|c| c.text.as_str())
+                .collect::<String>();
+            if !split && line.matches("KITA-EDITOR").count() == 2 {
+                renderer.draw(&term.grid);
+                split = true;
+                pty.write_all(b"iXYZ\x1b").unwrap();
+            } else if split && !edited && line.contains("XYZKITA-EDITOR") {
+                edited = true;
+                pty.write_all(b":qa!\r").unwrap();
+            } else if edited && !term.bracketed_paste && term.on_primary() {
+                exited = true;
+                break;
+            }
+        }
+        assert!(
+            split && edited && exited,
+            "{cmd}: split {split}, edit {edited}, exit {exited}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Requires SDL offscreen GL"]
+fn pane_pixels() {
+    unsafe extern "C" {
+        fn glReadPixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, data: *mut c_void);
+    }
+    let mut r = Renderer::new().unwrap();
+    let mut t = crate::terminal::Terminal::new(96, 30, 0);
+    t.feed(
+        "\x1b[?25l\x1b(0lqqk\x1b(B\r\n│  │\r\n└──┘\r\n\x1b[7m   \x1b[0m\x1b[44m\x1b[K".as_bytes(),
+        &mut vec![],
+    );
+    r.paint(&t.grid);
+    let pixel = |x, y| {
+        let mut rgba = [0u8; 4];
+        // SAFETY: one RGBA8 pixel fits in the four-byte array.
+        unsafe {
+            glReadPixels(
+                x,
+                r.height - 1 - y,
+                1,
+                1,
+                0x1908,
+                0x1401,
+                rgba.as_mut_ptr().cast(),
+            )
+        }
+        rgba
+    };
+    for x in 5..36 {
+        assert_eq!(pixel(x, 10), [220, 220, 220, 255])
+    }
+    for y in 10..51 {
+        assert_eq!(pixel(5, y), [220, 220, 220, 255])
+    }
+    assert_eq!(pixel(12, 65), [220, 220, 220, 255]);
+    assert_eq!(pixel(40, 65), [36, 114, 200, 255]);
 }

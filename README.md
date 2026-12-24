@@ -1,13 +1,24 @@
 # kitanitty
 
-Minimal terminal emulator in Rust. The current tree contains the **Phase 1 prototype**. Sixel, Kitty Graphics Protocol, configuration, clipboard, and font zoom are planned for later phases and are not implemented yet.
+Minimal terminal emulator in Rust. Supports Sixel, Kitty direct image transfers and system clipboard text. Configuration and font zoom are pending.
+
+## Copy and paste
+
+Drag with the left mouse button to select visible terminal text. Hold Shift while dragging when an application captures the mouse. Copy preserves explicit line breaks and joins automatically wrapped lines.
+
+| Action | Linux | macOS |
+|---|---|---|
+| Copy selection | Ctrl+Shift+C | Command+C |
+| Paste clipboard | Ctrl+Shift+V | Command+V |
+
+Ctrl+C still goes to the terminal application. Paste uses bracketed paste when enabled by the application. In normal mode each pasted line break acts like Enter.
 
 ## Architecture
 
 - `src/pty.rs`: POSIX PTY creation, shell launch, resize, and SIGWINCH.
 - `src/terminal.rs`: byte oriented VT/ANSI state machine. Terminal state is owned by the I/O thread.
 - `src/grid.rs`: fixed size visible cell rows, bounded `VecDeque` scrollback, alternate screen storage, and per row dirty flags.
-- `src/render.rs`: SDL2 window, OpenGL drawing, and a FreeType glyph atlas. Image textures will be owned here in later phases and positioned in cell coordinates.
+- `src/render.rs`: SDL2 window, OpenGL drawing, and a FreeType glyph atlas. Textures are cached while visible.
 - `src/main.rs`: window events, PTY input, and a bounded channel for rendered snapshots.
 
 The I/O thread parses PTY output. The window thread owns the OpenGL context. Synchronized output mode 2026 delays frame publication until the mode is disabled. The channel is bounded to keep the producer from creating an unbounded queue.
@@ -40,14 +51,43 @@ stty size
 vim -Nu NONE
 ```
 
-After Sixel and Kitty support is added, use these commands to verify images:
+Try any of these image viewers with a local PNG.
 
 ```sh
 img2sixel image.png
 chafa --format sixel image.png
-kitten icat image.png
+kitten icat --transfer-mode=stream image.png
+```
+
+## Full-screen terminal applications
+
+Try `vim -Nu NONE -c vsplit` or `nvim --clean -c vsplit`. Check the divider and status lines, then use `:qa!` to return to the shell. In tmux or Zellij, resize the window with multiple panes open and check that scrolling in a pane leaves the status bar intact.
+
+On Linux with SDL offscreen OpenGL, the following tests drive the installed editors via a PTY and check a simulated pane layout by reading pixels from OpenGL. The pane test does not start a multiplexer server.
+
+```sh
+SHELL=/bin/sh SDL_VIDEODRIVER=offscreen cargo test editor_smoke -- --ignored
+SDL_VIDEODRIVER=offscreen cargo test pane_pixels -- --ignored
+```
+
+## tuiland
+
+Run `cargo run --release --locked` from this repository in a graphical session. In the new terminal window, use an existing tuiland release build and its Wayland test client.
+
+```sh
+cd ~/subject/tuiland
+cargo build --release --all-targets
+./target/release/tuiland --no-gpu -p kitty-direct ./target/release/examples/simple_shm
+```
+
+Expect a moving gradient. Move the pointer, resize the window and press Ctrl+Backslash to exit. Replace `kitty-direct` with `sixel` for the other decoder. Select the protocol explicitly because automatic detection may choose text blocks. The shared memory mode `-p kitty` is unsupported.
+
+For an optional Linux integration test, run this in the kitanitty repository with a writable XDG_RUNTIME_DIR, Unix socket support and SDL offscreen OpenGL.
+
+```sh
+SHELL=/bin/sh SDL_VIDEODRIVER=offscreen TUILAND_BIN_DIR="$HOME/subject/tuiland/target/release" cargo test tuiland_smoke -- --ignored
 ```
 
 ## Current limits
 
-This prototype uploads glyphs to a GPU atlas, but currently redraws the full visible grid after each PTY update. It does not yet use GPU instancing or dirty row uploads. Basic mouse button reporting and application cursor keys are wired to window input. Mouse motion reporting, bracketed paste input, selection, and clipboard are not wired yet. The parser recognizes bracketed paste, mouse, and synchronized output modes. OSC, DCS, and APC strings are skipped until their terminators; image decoding begins in Phases 3 and 4.
+Kitty supports direct RGB, RGBA and PNG transfers with optional zlib compression, placement by ID, and deletion by ID or all. File transfers, cropping and Unicode placeholders are unsupported. Sixel supports RGB palette definitions, repeats and transparent backgrounds. Images are limited to 8192 pixels per axis and 64 MiB decoded. Images scroll off the visible grid without being retained in scrollback. Each published snapshot redraws the visible grid. GPU instancing and dirty row uploads are pending.

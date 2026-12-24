@@ -13,6 +13,10 @@ pub enum Color {
 pub struct Style {
     pub fg: Color,
     pub bg: Color,
+    pub dim: bool,
+    pub italic: bool,
+    pub strike: bool,
+    pub hidden: bool,
     pub bold: bool,
     pub underline: bool,
     pub inverse: bool,
@@ -22,6 +26,10 @@ impl Default for Style {
         Self {
             fg: Color::Default,
             bg: Color::Default,
+            dim: false,
+            italic: false,
+            strike: false,
+            hidden: false,
             bold: false,
             underline: false,
             inverse: false,
@@ -33,25 +41,44 @@ impl Default for Style {
 pub struct Cell {
     pub text: ArrayString<32>,
     pub width: u8,
+    pub wrapped: bool,
     pub style: Style,
+}
+impl Cell {
+    pub fn blank(bg: Color) -> Self {
+        Self {
+            style: Style {
+                bg,
+                ..Style::default()
+            },
+            ..Self::default()
+        }
+    }
 }
 impl Default for Cell {
     fn default() -> Self {
         Self {
             text: ArrayString::new(),
             width: 1,
+            wrapped: false,
             style: Style::default(),
         }
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Grid {
     pub cols: usize,
     pub rows: usize,
     pub cells: VecDeque<Vec<Cell>>,
     pub cursor_x: usize,
     pub cursor_y: usize,
+    pub kitty: crate::kitty::Kitty,
+    pub images: Vec<crate::graphics::Placement>,
+    pub erase_bg: Color,
+    pub cursor_shape: u8,
+    pub autowrap: bool,
+    pub origin: bool,
     pub cursor_visible: bool,
     pub dirty: Vec<bool>,
     pub scrollback: VecDeque<Vec<Cell>>,
@@ -68,6 +95,12 @@ impl Grid {
             cells: self.cells.clone(),
             cursor_x: self.cursor_x,
             cursor_y: self.cursor_y,
+            kitty: Default::default(),
+            images: self.images.clone(),
+            erase_bg: self.erase_bg,
+            cursor_shape: self.cursor_shape,
+            autowrap: self.autowrap,
+            origin: self.origin,
             cursor_visible: self.cursor_visible,
             dirty: self.dirty.clone(),
             scrollback: VecDeque::new(),
@@ -86,6 +119,12 @@ impl Grid {
             cells: VecDeque::from(vec![vec![Cell::default(); cols]; rows]),
             cursor_x: 0,
             cursor_y: 0,
+            kitty: Default::default(),
+            images: vec![],
+            erase_bg: Color::Default,
+            cursor_shape: 0,
+            autowrap: true,
+            origin: false,
             cursor_visible: true,
             dirty: vec![true; rows],
             scrollback: VecDeque::new(),
@@ -100,6 +139,9 @@ impl Grid {
         let rows = rows.max(1);
         for row in &mut self.cells {
             row.resize(cols, Cell::default());
+            if row[cols - 1].width == 2 {
+                row[cols - 1] = Cell::default();
+            }
         }
         self.cells.resize(rows, vec![Cell::default(); cols]);
         self.cols = cols;
@@ -115,6 +157,7 @@ impl Grid {
         self.dirty.fill(true);
     }
     pub fn clear(&mut self) {
+        self.images.clear();
         for row in &mut self.cells {
             row.fill(Cell::default());
         }
@@ -123,6 +166,11 @@ impl Grid {
         self.cursor_y = 0;
     }
     pub fn scroll_up(&mut self, count: usize) {
+        self.shift_images(
+            self.scroll_top,
+            self.scroll_bottom,
+            -(count.min(self.rows) as i32),
+        );
         for _ in 0..count.min(self.scroll_bottom - self.scroll_top + 1) {
             let full_screen = self.scroll_top == 0 && self.scroll_bottom == self.rows - 1;
             let removed = if full_screen {
@@ -137,12 +185,12 @@ impl Grid {
                     None
                 };
                 self.scrollback.push_back(removed);
-                recycled.unwrap_or_else(|| vec![Cell::default(); self.cols])
+                recycled.unwrap_or_else(|| vec![Cell::blank(self.erase_bg); self.cols])
             } else {
                 removed
             };
-            blank.resize(self.cols, Cell::default());
-            blank.fill(Cell::default());
+            blank.resize(self.cols, Cell::blank(self.erase_bg));
+            blank.fill(Cell::blank(self.erase_bg));
             if full_screen {
                 self.cells.push_back(blank);
             } else {
@@ -152,9 +200,14 @@ impl Grid {
         self.dirty[self.scroll_top..=self.scroll_bottom].fill(true);
     }
     pub fn scroll_down(&mut self, count: usize) {
+        self.shift_images(
+            self.scroll_top,
+            self.scroll_bottom,
+            count.min(self.rows) as i32,
+        );
         for _ in 0..count.min(self.scroll_bottom - self.scroll_top + 1) {
             let mut removed = self.cells.remove(self.scroll_bottom).unwrap();
-            removed.fill(Cell::default());
+            removed.fill(Cell::blank(self.erase_bg));
             self.cells.insert(self.scroll_top, removed);
         }
         self.dirty[self.scroll_top..=self.scroll_bottom].fill(true);
@@ -182,34 +235,43 @@ impl Grid {
             self.dirty[self.cursor_y] = true;
             return;
         }
-        if self.wrap_pending {
+        let width = width.min(self.cols);
+        if self.autowrap && (self.wrap_pending || self.cursor_x + width > self.cols) {
+            self.cells[self.cursor_y][self.cols - 1].wrapped = true;
             self.cursor_x = 0;
             self.linefeed();
-            self.wrap_pending = false;
         }
         if self.cursor_x + width > self.cols {
-            self.cursor_x = 0;
-            self.linefeed();
+            return;
         }
-        let width = width.min(self.cols);
+        let x = self.cursor_x;
+        let row = &mut self.cells[self.cursor_y];
+        if x > 0 && row[x].width == 0 {
+            row[x - 1] = Cell::blank(self.erase_bg);
+        }
+        if x + width < self.cols && row[x + width].width == 0 {
+            row[x + width] = Cell::blank(self.erase_bg);
+        }
         let mut text = ArrayString::new();
         text.push(ch);
         self.cells[self.cursor_y][self.cursor_x] = Cell {
             text,
             width: width as u8,
+            wrapped: false,
             style,
         };
         if width == 2 {
             self.cells[self.cursor_y][self.cursor_x + 1] = Cell {
                 text: ArrayString::new(),
                 width: 0,
+                wrapped: false,
                 style,
             };
         }
         self.dirty[self.cursor_y] = true;
         if self.cursor_x + width >= self.cols {
             self.cursor_x = self.cols - 1;
-            self.wrap_pending = true;
+            self.wrap_pending = self.autowrap;
         } else {
             self.cursor_x += width;
         }
@@ -220,67 +282,79 @@ impl Grid {
             2 => (0, self.cols),
             _ => (self.cursor_x, self.cols),
         };
-        self.cells[self.cursor_y][start.min(self.cols)..end.min(self.cols)].fill(Cell::default());
+        self.cells[self.cursor_y][start.min(self.cols)..end.min(self.cols)]
+            .fill(Cell::blank(self.erase_bg));
         self.dirty[self.cursor_y] = true;
     }
     pub fn insert_chars(&mut self, count: usize) {
         let x = self.cursor_x;
         let n = count.min(self.cols - x);
         self.cells[self.cursor_y][x..].rotate_right(n);
-        self.cells[self.cursor_y][x..x + n].fill(Cell::default());
+        self.cells[self.cursor_y][x..x + n].fill(Cell::blank(self.erase_bg));
         self.dirty[self.cursor_y] = true;
     }
     pub fn delete_chars(&mut self, count: usize) {
         let x = self.cursor_x;
         let n = count.min(self.cols - x);
         self.cells[self.cursor_y][x..].rotate_left(n);
-        self.cells[self.cursor_y][self.cols - n..].fill(Cell::default());
+        self.cells[self.cursor_y][self.cols - n..].fill(Cell::blank(self.erase_bg));
         self.dirty[self.cursor_y] = true;
     }
     pub fn insert_lines(&mut self, count: usize) {
-        if self.cursor_y > self.scroll_bottom {
+        if !(self.scroll_top..=self.scroll_bottom).contains(&self.cursor_y) {
             return;
         }
+        self.shift_images(
+            self.cursor_y,
+            self.scroll_bottom,
+            count.min(self.rows) as i32,
+        );
         for _ in 0..count.min(self.scroll_bottom - self.cursor_y + 1) {
             self.cells.remove(self.scroll_bottom);
             self.cells
-                .insert(self.cursor_y, vec![Cell::default(); self.cols]);
+                .insert(self.cursor_y, vec![Cell::blank(self.erase_bg); self.cols]);
         }
         self.dirty[self.cursor_y..=self.scroll_bottom].fill(true);
     }
     pub fn delete_lines(&mut self, count: usize) {
-        if self.cursor_y > self.scroll_bottom {
+        if !(self.scroll_top..=self.scroll_bottom).contains(&self.cursor_y) {
             return;
         }
+        self.shift_images(
+            self.cursor_y,
+            self.scroll_bottom,
+            -(count.min(self.rows) as i32),
+        );
         for _ in 0..count.min(self.scroll_bottom - self.cursor_y + 1) {
             self.cells.remove(self.cursor_y);
-            self.cells
-                .insert(self.scroll_bottom, vec![Cell::default(); self.cols]);
+            self.cells.insert(
+                self.scroll_bottom,
+                vec![Cell::blank(self.erase_bg); self.cols],
+            );
         }
         self.dirty[self.cursor_y..=self.scroll_bottom].fill(true);
     }
     pub fn erase_display(&mut self, mode: usize) {
         match mode {
-            2 | 3 => {
+            3 => self.scrollback.clear(),
+            2 => {
+                self.images.clear();
                 for row in &mut self.cells {
-                    row.fill(Cell::default());
+                    row.fill(Cell::blank(self.erase_bg));
                 }
                 self.mark_all();
             }
             1 => {
                 for y in 0..self.cursor_y {
-                    self.cells[y].fill(Cell::default());
+                    self.cells[y].fill(Cell::blank(self.erase_bg));
                     self.dirty[y] = true;
                 }
-                let old = self.cursor_x;
-                self.cursor_x = self.cols - 1;
                 self.erase_line(1);
-                self.cursor_x = old;
             }
             _ => {
                 self.erase_line(0);
                 for y in self.cursor_y + 1..self.rows {
-                    self.cells[y].fill(Cell::default());
+                    self.cells[y].fill(Cell::blank(self.erase_bg));
                     self.dirty[y] = true;
                 }
             }
@@ -288,6 +362,64 @@ impl Grid {
     }
 }
 
+pub fn rgb(color: Color, foreground: bool) -> (u8, u8, u8) {
+    match color {
+        Color::Default => {
+            if foreground {
+                (220, 220, 220)
+            } else {
+                (16, 18, 23)
+            }
+        }
+        Color::Rgb(r, g, b) => (r, g, b),
+        Color::Indexed(n) => {
+            const BASIC: [(u8, u8, u8); 16] = [
+                (0, 0, 0),
+                (205, 49, 49),
+                (13, 188, 121),
+                (229, 229, 16),
+                (36, 114, 200),
+                (188, 63, 188),
+                (17, 168, 205),
+                (229, 229, 229),
+                (102, 102, 102),
+                (241, 76, 76),
+                (35, 209, 139),
+                (245, 245, 67),
+                (59, 142, 234),
+                (214, 112, 214),
+                (41, 184, 219),
+                (255, 255, 255),
+            ];
+            if n < 16 {
+                BASIC[n as usize]
+            } else if n < 232 {
+                let k = n - 16;
+                let v = |c: u8| if c == 0 { 0 } else { 55 + 40 * c };
+                (v(k / 36), v(k / 6 % 6), v(k % 6))
+            } else {
+                let v = 8 + 10 * (n - 232);
+                (v, v, v)
+            }
+        }
+    }
+}
+impl Style {
+    pub fn colors(self) -> ((u8, u8, u8), (u8, u8, u8)) {
+        let mut fg = rgb(self.fg, true);
+        let mut bg = rgb(self.bg, false);
+        if self.inverse {
+            std::mem::swap(&mut fg, &mut bg)
+        }
+        if self.dim {
+            fg = (fg.0 / 2, fg.1 / 2, fg.2 / 2)
+        }
+        if self.hidden {
+            fg = bg
+        }
+        (fg, bg)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

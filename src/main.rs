@@ -1,7 +1,11 @@
+mod clipboard;
+mod graphics;
 mod grid;
+mod kitty;
 mod pty;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod render;
+mod sixel;
 mod terminal;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -15,7 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cols = (renderer.width / renderer.cell_w).max(1) as usize;
     let rows = (renderer.height / renderer.cell_h).max(1) as usize;
     let pty = Arc::new(pty::Pty::spawn(cols as u16, rows as u16)?);
-    let (frames_tx, frames_rx) = mpsc::sync_channel::<(grid::Grid, bool, u16, bool)>(2);
+    let (frames_tx, frames_rx) = mpsc::sync_channel::<(grid::Grid, bool, u16, bool, bool)>(2);
     let (resize_tx, resize_rx) = mpsc::channel::<(usize, usize)>();
     let reader = Arc::clone(&pty);
     std::thread::spawn(move || {
@@ -59,6 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         terminal.app_cursor,
                         terminal.mouse_mode,
                         terminal.mouse_sgr,
+                        terminal.bracketed_paste,
                     ))
                     .is_ok()
             {
@@ -72,9 +77,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut app_cursor = false;
     let mut mouse_mode = 0;
     let mut mouse_sgr = false;
+    let mut visible = grid::Grid::new(cols, rows, 0);
+    let mut bracketed = false;
+    let mut outgoing = std::collections::VecDeque::<u8>::new();
     loop {
+        let mut redraw = false;
+        let mut latest = None;
+        loop {
+            match frames_rx.try_recv() {
+                Ok(frame) => latest = Some(frame),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+        if let Some((grid, cursor, mouse, sgr, paste)) = latest {
+            if grid.cols != visible.cols
+                || grid.rows != visible.rows
+                || (0..grid.rows).any(|y| {
+                    renderer
+                        .selection
+                        .range(&visible, y)
+                        .is_some_and(|r| visible.cells[y][r.clone()] != grid.cells[y][r])
+                })
+            {
+                renderer.selection.clear();
+            }
+            visible = grid;
+            app_cursor = cursor;
+            mouse_mode = mouse;
+            mouse_sgr = sgr;
+            bracketed = paste;
+            redraw = true;
+        }
+
         for event in renderer.poll() {
+            if matches!(
+                event,
+                Event::Resize(..) | Event::Input(_) | Event::Arrow(_) | Event::Paste
+            ) {
+                redraw |= renderer.selection.clear();
+            }
             match event {
+                Event::Copy => {
+                    let text = renderer.selection.text(&visible);
+                    if !text.is_empty() && !clipboard::set(&text) {
+                        eprintln!("Could not set clipboard")
+                    }
+                }
+                Event::Paste => {
+                    if let Some(text) = clipboard::get() {
+                        outgoing.extend(clipboard::paste(&text, bracketed));
+                    }
+                }
                 Event::Quit => return Ok(()),
                 Event::Resize(w, h) => {
                     renderer.width = w;
@@ -85,18 +139,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = resize_tx.send((cols, rows));
                 }
                 Event::Input(bytes) => {
-                    pty.write_all(&bytes)?;
+                    outgoing.extend(bytes);
                 }
                 Event::Arrow(letter) => {
-                    pty.write_all(&[0x1b, if app_cursor { b'O' } else { b'[' }, letter])?;
+                    outgoing.extend([0x1b, if app_cursor { b'O' } else { b'[' }, letter]);
                 }
-                Event::Mouse { x, y, button, down } if mouse_mode != 0 => {
-                    let code = match button {
-                        1 => 0,
-                        2 => 1,
-                        3 => 2,
-                        _ => continue,
-                    };
+                Event::Mouse {
+                    x,
+                    y,
+                    code,
+                    down,
+                    shift,
+                } if (code == 0 && down && (mouse_mode == 0 || shift))
+                    || (renderer.selection.dragging && matches!(code, 0 | 32)) =>
+                {
+                    let point = (
+                        ((y / renderer.cell_h).max(0) as usize).min(visible.rows - 1),
+                        ((x / renderer.cell_w).max(0) as usize).min(visible.cols - 1),
+                    );
+                    if code == 0 && down {
+                        renderer.selection.start(point);
+                        redraw = true;
+                    } else {
+                        redraw |= renderer.selection.update(point);
+                        if !down {
+                            renderer.selection.dragging = false;
+                        }
+                    }
+                }
+                Event::Mouse {
+                    x, y, code, down, ..
+                } if mouse_mode != 0 => {
+                    if (32..64).contains(&code)
+                        && (mouse_mode == 1000 || (mouse_mode == 1002 && code == 35))
+                    {
+                        continue;
+                    }
                     let col = (x / renderer.cell_w).max(0) as usize + 1;
                     let row = (y / renderer.cell_h).max(0) as usize + 1;
                     let bytes = if mouse_sgr {
@@ -118,24 +196,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             (row.min(223) + 32) as u8,
                         ]
                     };
-                    pty.write_all(&bytes)?;
+                    outgoing.extend(bytes);
                 }
                 Event::Mouse { .. } => {}
             }
         }
-        let mut latest = None;
-        loop {
-            match frames_rx.try_recv() {
-                Ok(frame) => latest = Some(frame),
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+
+        if !outgoing.is_empty() {
+            let bytes = outgoing.as_slices().0;
+            // Nonblocking writes leave the window responsive if the child stops reading.
+            let n = pty.try_write(&bytes[..bytes.len().min(65536)])?;
+            outgoing.drain(..n);
+            if outgoing.is_empty() && outgoing.capacity() > 65536 {
+                outgoing.shrink_to_fit();
             }
         }
-        if let Some((grid, cursor, mouse, sgr)) = latest {
-            app_cursor = cursor;
-            mouse_mode = mouse;
-            mouse_sgr = sgr;
-            renderer.draw(&grid);
+        if redraw {
+            renderer.draw(&visible);
         }
         std::thread::sleep(Duration::from_millis(2));
     }

@@ -10,8 +10,8 @@ impl Pty {
         let size = libc::winsize {
             ws_row: rows,
             ws_col: cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
+            ws_xpixel: cols.saturating_mul(crate::graphics::CW as u16),
+            ws_ypixel: rows.saturating_mul(crate::graphics::CH as u16),
         };
         // SAFETY: forkpty initializes master and creates a child process with a controlling PTY.
         let child =
@@ -44,8 +44,8 @@ impl Pty {
         let size = libc::winsize {
             ws_row: rows,
             ws_col: cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
+            ws_xpixel: cols.saturating_mul(crate::graphics::CW as u16),
+            ws_ypixel: rows.saturating_mul(crate::graphics::CH as u16),
         };
         // SAFETY: master is an open PTY file descriptor and size is initialized.
         if unsafe { libc::ioctl(self.master, libc::TIOCSWINSZ, &size) } < 0 {
@@ -57,30 +57,36 @@ impl Pty {
         }
         Ok(())
     }
+    pub fn try_write(&self, bytes: &[u8]) -> io::Result<usize> {
+        loop {
+            // SAFETY: the PTY owns master, and bytes remains valid during write.
+            let n = unsafe { libc::write(self.master, bytes.as_ptr().cast(), bytes.len()) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let err = io::Error::last_os_error();
+            match err.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return Ok(0),
+                _ => return Err(err),
+            }
+        }
+    }
     pub fn write_all(&self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
-            // SAFETY: master is open and bytes points to valid memory.
-            let n = unsafe { libc::write(self.master, bytes.as_ptr().cast(), bytes.len()) };
-            if n < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::Interrupted {
-                    continue;
+            let n = self.try_write(bytes)?;
+            if n == 0 {
+                let mut descriptor = libc::pollfd {
+                    fd: self.master,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: descriptor points to a valid pollfd for the owned PTY.
+                if unsafe { libc::poll(&mut descriptor, 1, -1) } < 0 {
+                    return Err(io::Error::last_os_error());
                 }
-                if e.kind() == io::ErrorKind::WouldBlock {
-                    let mut descriptor = libc::pollfd {
-                        fd: self.master,
-                        events: libc::POLLOUT,
-                        revents: 0,
-                    };
-                    // SAFETY: descriptor points to a valid pollfd for the owned PTY.
-                    if unsafe { libc::poll(&mut descriptor, 1, -1) } < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    continue;
-                }
-                return Err(e);
             }
-            bytes = &bytes[n as usize..];
+            bytes = &bytes[n..];
         }
         Ok(())
     }
