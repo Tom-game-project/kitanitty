@@ -1,0 +1,14 @@
+[package]
+name = "kitanitty"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+libc = "=0.2.191"
+unicode-width = "=0.2.2"
+arrayvec = "=0.7.8"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
