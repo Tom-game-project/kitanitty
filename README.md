@@ -1,6 +1,6 @@
 # kitanitty
 
-Minimal terminal emulator in Rust. Supports Sixel, Kitty direct image transfers and system clipboard text. Configuration and font zoom are pending.
+Minimal terminal emulator in Rust. Supports Sixel, Kitty direct image transfers (including source cropping and Unicode placeholders), Kitty keyboard protocol (flag 1), and system clipboard text. Configuration and font zoom are pending.
 
 ## Copy and paste
 
@@ -18,6 +18,7 @@ Ctrl+C still goes to the terminal application. Paste uses bracketed paste when e
 - `src/pty.rs`: POSIX PTY creation, shell launch, resize, and SIGWINCH.
 - `src/terminal.rs`: byte oriented VT/ANSI state machine. Terminal state is owned by the I/O thread.
 - `src/grid.rs`: fixed size visible cell rows, bounded `VecDeque` scrollback, alternate screen storage, and per row dirty flags.
+- `src/keys.rs`: SDL keycode encoding for xterm modifiers and Kitty keyboard protocol flag 1.
 - `src/render.rs`: SDL2 window, OpenGL drawing, and a FreeType glyph atlas. Textures are cached while visible.
 - `src/main.rs`: window events, PTY input, and a bounded channel for rendered snapshots.
 
@@ -68,6 +69,19 @@ On Linux with SDL offscreen OpenGL, the following tests drive the installed edit
 ```sh
 SHELL=/bin/sh SDL_VIDEODRIVER=offscreen cargo test editor_smoke -- --ignored
 SDL_VIDEODRIVER=offscreen cargo test pane_pixels -- --ignored
+SDL_VIDEODRIVER=offscreen cargo test crop_and_placeholder_pixels -- --ignored
+SHELL=/bin/sh SDL_VIDEODRIVER=offscreen cargo test sdl_key_events_to_pty -- --ignored
+```
+
+## tmux and docview.nvim
+
+kitanitty supports Kitty graphics source cropping (`x`, `y`, `w`, `h`), virtual placements (`U=1`), and Unicode placeholders (`U+10EEEE` with combining row/column/MSB diacritics and SGR 58/59 underline color placement IDs).
+
+tmux strips graphics sequences unless passthrough is enabled. Check the active setting and enable passthrough and truecolor (see [patches/tmux.conf.example](patches/tmux.conf.example)):
+
+```sh
+tmux show-options -Apv allow-passthrough
+tmux set -g allow-passthrough on
 ```
 
 ## tuiland
@@ -81,6 +95,14 @@ cargo build --release --all-targets
 ```
 
 Expect a moving gradient. Move the pointer, resize the window and press Ctrl+Backslash to exit. Replace `kitty-direct` with `sixel` for the other decoder. Select the protocol explicitly because automatic detection may choose text blocks. The shared memory mode `-p kitty` is unsupported.
+
+To display tuiland inside tmux with Kitty Unicode placeholders (wrapping each APC chunk, virtual placement, and delete in `DCS tmux;` with doubled ESC bytes), apply [patches/tuiland-tmux-kitty.patch](patches/tuiland-tmux-kitty.patch) to `~/subject/tuiland`, enable `allow-passthrough on` in tmux, and run `-p kitty-direct`:
+
+```sh
+git -C ~/subject/tuiland apply /path/to/kitanitty/patches/tuiland-tmux-kitty.patch
+cargo build --release --manifest-path ~/subject/tuiland/Cargo.toml
+./target/release/tuiland --no-gpu -p kitty-direct ./target/release/examples/simple_shm
+```
 
 For an optional Linux integration test, run this in the kitanitty repository with a writable XDG_RUNTIME_DIR, Unix socket support and SDL offscreen OpenGL.
 
@@ -103,4 +125,4 @@ SDL_VIDEODRIVER=offscreen cargo test image_replacement_pixels -- --ignored
 
 ## Current limits
 
-Kitty supports direct RGB, RGBA and PNG transfers with optional zlib compression, placement by ID, and deletion by ID or all. File transfers, cropping and Unicode placeholders are unsupported. Sixel supports RGB palette definitions, repeats and transparent backgrounds. Images are limited to 8192 pixels per axis and 64 MiB decoded. Images scroll off the visible grid without being retained in scrollback. Each published snapshot redraws the visible grid. GPU instancing and dirty row uploads are pending.
+Kitty supports direct RGB, RGBA and PNG transfers with optional zlib compression, source rectangle cropping (`x`, `y`, `w`, `h`), z-index layering, placement by ID, virtual placements (`U=1`) with Unicode placeholders (`U+10EEEE`), and deletion by ID or all. File (`t=f`) and shared memory (`t=s`) transfers are unsupported. Kitty keyboard protocol supports disambiguate mode (flag 1) and per-screen stack push/pop. Sixel supports RGB palette definitions, repeats and transparent backgrounds. Images are limited to 8192 pixels per axis and 64 MiB decoded. Images scroll off the visible grid without being retained in scrollback. Each published snapshot redraws the visible grid. GPU instancing and dirty row uploads are pending.

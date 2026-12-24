@@ -6,6 +6,7 @@ use std::sync::{
 pub const CW: usize = 10;
 pub const CH: usize = 20;
 pub const LIMIT: usize = 64 << 20;
+pub const FULL_SRC: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 pub fn size(w: usize, h: usize) -> Option<usize> {
     (w > 0 && h > 0 && w <= 8192 && h <= 8192 && w * h <= LIMIT / 4).then(|| w * h * 4)
 }
@@ -41,8 +42,10 @@ pub struct Placement {
     pub y: i32,
     pub w: usize,
     pub h: usize,
+    pub src: [f32; 4],
     pub id: u32,
     pub pid: u32,
+    pub z: i32,
 }
 impl crate::grid::Grid {
     pub fn place(&mut self, p: Placement) {

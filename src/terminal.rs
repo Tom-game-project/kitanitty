@@ -46,6 +46,7 @@ pub struct Terminal {
     pub mouse_mode: u16,
     pub mouse_sgr: bool,
     pub synchronized: bool,
+    pub removed_image: bool,
     line_sets: [bool; 2],
     active_set: usize,
     last: Option<char>,
@@ -71,6 +72,7 @@ impl Terminal {
             mouse_mode: 0,
             mouse_sgr: false,
             synchronized: false,
+            removed_image: false,
             line_sets: [false; 2],
             active_set: 0,
             last: None,
@@ -300,7 +302,9 @@ impl Terminal {
             State::ApcEsc => {
                 if b == b'\\' && self.payload.len() <= 65536 {
                     let mut kitty = std::mem::take(&mut self.grid.kitty);
+                    let count = self.grid.images.len() + kitty.virtual_count();
                     kitty.handle(&mut self.grid, &self.payload, replies);
+                    self.removed_image |= self.grid.images.len() + kitty.virtual_count() < count;
                     self.grid.kitty = kitty;
                 }
                 self.state = if b == b'\\' {
@@ -358,6 +362,39 @@ impl Terminal {
         self.grid.wrap_pending = c.wrap && self.grid.cursor_x == self.grid.cols - 1;
     }
     fn csi(&mut self, code: u8, replies: &mut Vec<u8>) {
+        if code == b'u' && matches!(self.params.first(), Some(b'?' | b'>' | b'<' | b'=')) {
+            let mut nums = self.params[1..]
+                .split(|&x| x == b';')
+                .map(|v| std::str::from_utf8(v).ok()?.parse::<u8>().ok());
+            let n = nums.next().flatten();
+            let g = &mut self.grid;
+            match self.params[0] {
+                b'?' => {
+                    replies.extend_from_slice(format!("\x1b[?{}u", g.keyboard_flags).as_bytes())
+                }
+                b'<' => {
+                    for _ in 0..n.unwrap_or(1).max(1) {
+                        g.keyboard_flags = g.keyboard_stack.pop().unwrap_or_default()
+                    }
+                }
+                b'>' => {
+                    if g.keyboard_stack.is_full() {
+                        g.keyboard_stack.remove(0);
+                    }
+                    g.keyboard_stack.push(g.keyboard_flags);
+                    g.keyboard_flags = n.unwrap_or(0) & 1;
+                }
+                _ => {
+                    let flags = n.unwrap_or(0) & 1;
+                    match nums.next().flatten() {
+                        Some(2) => g.keyboard_flags |= flags,
+                        Some(3) => g.keyboard_flags &= !flags,
+                        _ => g.keyboard_flags = flags,
+                    }
+                }
+            }
+            return;
+        }
         let private = self.params.first() == Some(&b'?');
         let raw = if private {
             &self.params[1..]
@@ -447,6 +484,28 @@ impl Terminal {
                 } else {
                     4
                 });
+            } else if matches!(v, 38 | 48 | 58) && group.contains(&b':') {
+                let sub: ArrayVec<&[u8], 8> = parts.collect();
+                let _ = values.try_push(v);
+                match sub.first().copied().map(parse) {
+                    Some(2) if sub.len() >= 5 => {
+                        let _ = values.try_push(2);
+                        for p in &sub[2..5] {
+                            let _ = values.try_push(parse(p));
+                        }
+                    }
+                    Some(2) if sub.len() == 4 => {
+                        let _ = values.try_push(2);
+                        for p in &sub[1..4] {
+                            let _ = values.try_push(parse(p));
+                        }
+                    }
+                    Some(5) if sub.len() >= 2 => {
+                        let _ = values.try_push(5);
+                        let _ = values.try_push(parse(sub[1]));
+                    }
+                    _ => {}
+                }
             } else {
                 let _ = values.try_push(v);
                 for sub in parts.filter(|part| !part.is_empty()) {
@@ -632,6 +691,7 @@ impl Terminal {
                 100..=107 => self.style.bg = Color::Indexed((values[i] - 100 + 8) as u8),
                 39 => self.style.fg = Color::Default,
                 49 => self.style.bg = Color::Default,
+                59 => self.style.ul = Color::Default,
                 38 | 48 | 58 => {
                     let target = values[i];
                     let color = match values.get(i + 1) {
@@ -655,6 +715,8 @@ impl Terminal {
                             self.style.fg = color;
                         } else if target == 48 {
                             self.style.bg = color;
+                        } else {
+                            self.style.ul = color;
                         }
                     }
                 }
@@ -738,7 +800,10 @@ mod tui_tests {
             &mut r,
         );
         t.feed(b"\\\x1b[5n\x1b[6 qX", &mut r);
-        assert_eq!(r, b"\x1b[?2026;2$y\x1b]11;rgb:1010/1212/1717\x1b\\\x1b[0n");
+        assert_eq!(
+            r,
+            b"\x1b[?0u\x1b[?2026;2$y\x1b]11;rgb:1010/1212/1717\x1b\\\x1b[0n"
+        );
         assert_eq!(t.grid.cursor_shape, 6);
         let c = &t.grid.cells[1][2];
         assert_eq!(c.text.as_str(), "X");
@@ -776,4 +841,59 @@ fn continuous_image_stream() {
         assert_eq!(changed == Update::Pending, i + 1 == image.len());
     }
     assert_eq!(t.grid.images.len(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn kitty_keyboard_stack_and_screens() {
+    let mut t = Terminal::new(8, 2, 0);
+    let mut r = vec![];
+    t.feed(b"\x1b[?u", &mut r);
+    assert_eq!(r, b"\x1b[?0u");
+    r.clear();
+    // Push flags=1, then update with mode 3 (clear) and mode 2 (or).
+    t.feed(b"\x1b[>1u\x1b[?u", &mut r);
+    assert_eq!(r, b"\x1b[?1u");
+    r.clear();
+    t.feed(b"\x1b[=1;3u\x1b[?u\x1b[=1;2u\x1b[?u", &mut r);
+    assert_eq!(r, b"\x1b[?0u\x1b[?1u");
+    r.clear();
+    // Alternate screen has independent keyboard state and stack.
+    t.feed(
+        b"\x1b[?1049h\x1b[?u\x1b[>1u\x1b[>0u\x1b[?u\x1b[<1u\x1b[?u",
+        &mut r,
+    );
+    assert_eq!(r, b"\x1b[?0u\x1b[?0u\x1b[?1u");
+    r.clear();
+    t.feed(b"\x1b[?1049l\x1b[?u", &mut r);
+    assert_eq!(r, b"\x1b[?1u");
+    r.clear();
+    // Pop restores previous flags, popping empty stack returns 0.
+    t.feed(b"\x1b[<u\x1b[?u\x1b[<5u\x1b[?u", &mut r);
+    assert_eq!(r, b"\x1b[?0u\x1b[?0u");
+    // Pushing past stack capacity (16) drops oldest without panicking.
+    for i in 0..20 {
+        let seq = format!("\x1b[>{}u", i & 1);
+        t.feed(seq.as_bytes(), &mut r);
+    }
+    assert_eq!(t.grid.keyboard_stack.len(), 16);
+}
+
+#[cfg(test)]
+#[test]
+fn sgr_underline_color_and_reset() {
+    let mut t = Terminal::new(8, 2, 0);
+    let mut r = vec![];
+    t.feed(
+        b"\x1b[58;5;7mA\x1b[58;2;1;2;3mB\x1b[58:5:9mC\x1b[58:2::10:20:30mD\x1b[58:2:0:40:50:60mE\x1b[58:2:70:80:90mF\x1b[59mG\x1b[58;5;4;0mH",
+        &mut r,
+    );
+    assert_eq!(t.grid.cells[0][0].style.ul, Color::Indexed(7));
+    assert_eq!(t.grid.cells[0][1].style.ul, Color::Rgb(1, 2, 3));
+    assert_eq!(t.grid.cells[0][2].style.ul, Color::Indexed(9));
+    assert_eq!(t.grid.cells[0][3].style.ul, Color::Rgb(10, 20, 30));
+    assert_eq!(t.grid.cells[0][4].style.ul, Color::Rgb(40, 50, 60));
+    assert_eq!(t.grid.cells[0][5].style.ul, Color::Rgb(70, 80, 90));
+    assert_eq!(t.grid.cells[0][6].style.ul, Color::Default);
+    assert_eq!(t.grid.cells[0][7].style.ul, Color::Default);
 }

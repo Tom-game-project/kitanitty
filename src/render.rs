@@ -28,6 +28,10 @@ unsafe extern "C" {
     fn SDL_StartTextInput();
     fn SDL_GetModState() -> c_int;
     fn SDL_GetMouseState(x: *mut i32, y: *mut i32) -> u32;
+    #[cfg(test)]
+    fn SDL_GetWindowID(window: *mut c_void) -> u32;
+    #[cfg(test)]
+    fn SDL_PushEvent(event: *mut u8) -> c_int;
 }
 #[cfg_attr(target_os = "linux", link(name = "GL"))]
 #[cfg_attr(target_os = "macos", link(name = "OpenGL", kind = "framework"))]
@@ -189,7 +193,7 @@ pub enum Event {
     Quit,
     Resize(i32, i32),
     Input(Vec<u8>),
-    Arrow(u8),
+
     Mouse {
         x: i32,
         y: i32,
@@ -215,7 +219,13 @@ impl ImageBatch {
         self.covered.clear();
         self.live.clear();
         self.visible.clear();
-        for (index, p) in grid.images.iter().enumerate().rev() {
+        self.visible.extend(0..grid.images.len());
+        self.visible.sort_unstable_by_key(|&i| {
+            let p = &grid.images[i];
+            std::cmp::Reverse((p.z, p.id, i))
+        });
+        self.visible.retain(|&index| {
+            let p = &grid.images[index];
             let x = p.x * crate::graphics::CW as i32;
             let y = p.y * crate::graphics::CH as i32;
             let rect = (x, y, p.w, p.h);
@@ -225,7 +235,7 @@ impl ImageBatch {
                 || y + p.h as i32 <= 0
                 || self.covered.contains(&rect)
             {
-                continue;
+                return false;
             }
             // A newer RGB tile hides an older tile with the same bounds.
             // Keep both placements so deletion can reveal the older one.
@@ -233,11 +243,12 @@ impl ImageBatch {
                 self.covered.insert(rect);
             }
             self.live.insert(p.image.key);
-            self.visible.push(index);
-        }
+            true
+        });
     }
 }
 pub struct Renderer {
+    suppress_text: bool,
     pub selection: crate::clipboard::Selection,
     window: *mut c_void,
     context: *mut c_void,
@@ -381,6 +392,7 @@ impl Renderer {
             glEnable(0x0be2);
             glBlendFunc(0x0302, 0x0303);
             Ok(Self {
+                suppress_text: false,
                 window,
                 context,
                 library,
@@ -401,13 +413,60 @@ impl Renderer {
             })
         }
     }
-    pub fn poll(&self) -> Vec<Event> {
+    fn decode_key_or_text(
+        suppress_text: &mut bool,
+        bytes: &[u8],
+        app: bool,
+        extended: bool,
+        out: &mut Vec<Event>,
+    ) -> bool {
+        let kind = u32::from_ne_bytes(bytes[0..4].try_into().unwrap());
+        match kind {
+            0x301 | 0x302 => {
+                *suppress_text = false;
+                true
+            }
+            0x303 => {
+                if std::mem::take(suppress_text) {
+                    return true;
+                }
+                let len = bytes[12..44].iter().position(|b| *b == 0).unwrap_or(32);
+                if len > 0 {
+                    out.push(Event::Input(bytes[12..12 + len].to_vec()));
+                }
+                true
+            }
+            0x300 => {
+                *suppress_text = false;
+                let key = i32::from_ne_bytes(bytes[20..24].try_into().unwrap());
+                let modifiers = u16::from_ne_bytes(bytes[24..26].try_into().unwrap());
+                if let Some(action) = clipboard_key(key, modifiers) {
+                    *suppress_text = true;
+                    if bytes[13] == 0 {
+                        out.push(action)
+                    }
+                    return true;
+                }
+                if let Some(seq) = crate::keys::encode(key, modifiers, app, extended) {
+                    *suppress_text = (32..=126).contains(&key);
+                    out.push(Event::Input(seq));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+    pub fn poll(&mut self, app: bool, extended: bool) -> Vec<Event> {
         let mut out = Vec::new();
         let mut raw = [0u64; 8];
         // SAFETY: SDL_PollEvent writes at most SDL_Event's 56 bytes into 64 aligned bytes.
         unsafe {
             while SDL_PollEvent(raw.as_mut_ptr().cast()) != 0 {
                 let bytes = std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), 64);
+                if Self::decode_key_or_text(&mut self.suppress_text, bytes, app, extended, &mut out)
+                {
+                    continue;
+                }
                 let kind = u32::from_ne_bytes(bytes[0..4].try_into().unwrap());
                 match kind {
                     0x100 => out.push(Event::Quit),
@@ -415,12 +474,6 @@ impl Renderer {
                         let w = i32::from_ne_bytes(bytes[16..20].try_into().unwrap());
                         let h = i32::from_ne_bytes(bytes[20..24].try_into().unwrap());
                         out.push(Event::Resize(w, h));
-                    }
-                    0x303 => {
-                        let len = bytes[12..44].iter().position(|b| *b == 0).unwrap_or(32);
-                        if len > 0 {
-                            out.push(Event::Input(bytes[12..12 + len].to_vec()));
-                        }
                     }
                     0x401 | 0x402 => {
                         out.push(Event::Mouse {
@@ -457,51 +510,6 @@ impl Renderer {
                                 code: if wheel > 0 { 64 } else { 65 },
                                 down: true,
                             })
-                        }
-                    }
-                    0x300 => {
-                        let key = i32::from_ne_bytes(bytes[20..24].try_into().unwrap());
-                        let modifiers = u16::from_ne_bytes(bytes[24..26].try_into().unwrap());
-                        if let Some(action) = clipboard_key(key, modifiers) {
-                            if bytes[13] == 0 {
-                                out.push(action)
-                            }
-                            continue;
-                        }
-                        if modifiers & 0x00c0 != 0 && key == 92 {
-                            out.push(Event::Input(vec![28]));
-                            continue;
-                        }
-                        if modifiers & 0x00c0 != 0 && (b'a' as i32..=b'z' as i32).contains(&key) {
-                            out.push(Event::Input(vec![(key as u8 - b'a') + 1]));
-                            continue;
-                        }
-                        let arrow = match key {
-                            1073741906 => Some(b'A'),
-                            1073741905 => Some(b'B'),
-                            1073741903 => Some(b'C'),
-                            1073741904 => Some(b'D'),
-                            _ => None,
-                        };
-                        if let Some(arrow) = arrow {
-                            out.push(Event::Arrow(arrow));
-                            continue;
-                        }
-                        let seq: &[u8] = match key {
-                            13 => b"\r",
-                            8 => b"\x7f",
-                            9 => b"\t",
-                            27 => b"\x1b",
-                            127 => b"\x1b[3~",
-                            1073741897 => b"\x1b[2~",
-                            1073741898 => b"\x1b[H",
-                            1073741901 => b"\x1b[F",
-                            1073741899 => b"\x1b[5~",
-                            1073741902 => b"\x1b[6~",
-                            _ => b"",
-                        };
-                        if !seq.is_empty() {
-                            out.push(Event::Input(seq.to_vec()));
                         }
                     }
                     _ => {}
@@ -579,15 +587,18 @@ impl Renderer {
             Some(glyph)
         }
     }
-    fn draw_images(&mut self, grid: &Grid) {
-        if self.images.is_empty() && grid.images.is_empty() {
-            return;
-        }
+    fn prepare_images(&mut self, grid: &Grid) {
         let batch = &mut self.batch;
         batch.prepare(grid, self.width, self.height);
         // Reuse only within this paint. No spare GPU storage survives a frame.
         for (_, tex) in self.images.extract_if(|key, _| !batch.live.contains(key)) {
             batch.retired.push(tex);
+        }
+    }
+    fn draw_images(&mut self, grid: &Grid, layer: u8) {
+        let batch = &mut self.batch;
+        if batch.visible.is_empty() && batch.retired.is_empty() {
+            return;
         }
         // SAFETY: this thread owns the current context. Image::new validates pixel lengths.
         unsafe {
@@ -596,6 +607,16 @@ impl Renderer {
             let mut blending = true;
             for &index in batch.visible.iter().rev() {
                 let p = &grid.images[index];
+                let plane = if p.z < -(1 << 30) {
+                    0
+                } else if p.z < 0 {
+                    1
+                } else {
+                    2
+                };
+                if plane != layer {
+                    continue;
+                }
                 let im = &p.image;
                 let needs_blend = !im.rgb;
                 if blending != needs_blend {
@@ -662,18 +683,28 @@ impl Renderer {
                     Texture { name, size }
                 });
                 glBindTexture(0x0de1, tex.name);
+                let [u0, v0, u1, v1] = p.src;
+                let x0 = (p.x * self.cell_w) as f32;
+                let y0 = (p.y * self.cell_h) as f32;
+                let x1 = x0 + p.w as f32;
+                let y1 = y0 + p.h as f32;
                 glBegin(7);
-                for (u, v) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
-                    glTexCoord2f(u, v);
-                    glVertex2f(
-                        (p.x * self.cell_w) as f32 + u * p.w as f32,
-                        (p.y * self.cell_h) as f32 + v * p.h as f32,
-                    );
-                }
+                glTexCoord2f(u0, v0);
+                glVertex2f(x0, y0);
+                glTexCoord2f(u1, v0);
+                glVertex2f(x1, y0);
+                glTexCoord2f(u1, v1);
+                glVertex2f(x1, y1);
+                glTexCoord2f(u0, v1);
+                glVertex2f(x0, y1);
                 glEnd();
             }
             if !blending {
                 glEnable(0x0be2)
+            }
+            glDisable(0x0de1);
+            if layer != 2 {
+                return;
             }
             if grid.images.is_empty() || batch.upload.capacity() > 1024 * 1024 {
                 batch.upload = Vec::new();
@@ -709,9 +740,13 @@ impl Renderer {
                 }
             }
             glEnd();
+            self.draw_images(grid, 1);
             for row in &grid.cells {
                 for cell in row {
-                    if lines(cell.text.as_str()).is_some() || cell.text.as_str() == " " {
+                    if cell.text.starts_with(crate::kitty::PLACEHOLDER)
+                        || lines(cell.text.as_str()).is_some()
+                        || cell.text.as_str() == " "
+                    {
                         continue;
                     }
                     for ch in cell.text.chars() {
@@ -724,7 +759,7 @@ impl Renderer {
             glBegin(7);
             for (y, row) in grid.cells.iter().enumerate() {
                 for (x, cell) in row.iter().enumerate() {
-                    if cell.width == 0 {
+                    if cell.width == 0 || cell.text.starts_with(crate::kitty::PLACEHOLDER) {
                         continue;
                     }
                     let (r, g, b) = cell.style.colors().0;
@@ -749,17 +784,26 @@ impl Renderer {
             glBegin(7);
             for (y, row) in grid.cells.iter().enumerate() {
                 for (x, cell) in row.iter().enumerate() {
+                    if cell.text.starts_with(crate::kitty::PLACEHOLDER) {
+                        continue;
+                    }
                     let (r, g, b) = cell.style.colors().0;
                     let px = (x as i32 * self.cell_w) as f32;
                     let py = (y as i32 * self.cell_h) as f32;
                     let w = self.cell_w as f32;
                     let h = self.cell_h as f32;
                     if cell.style.underline || cell.style.strike {
-                        glColor4ub(r, g, b, 255);
                         if cell.style.underline {
-                            quad(px, py + h - 3., w, 1.)
+                            let (ur, ug, ub) = if cell.style.ul == crate::grid::Color::Default {
+                                (r, g, b)
+                            } else {
+                                crate::grid::rgb(cell.style.ul, true)
+                            };
+                            glColor4ub(ur, ug, ub, 255);
+                            quad(px, py + h - 3., w, 1.);
                         }
                         if cell.style.strike {
+                            glColor4ub(r, g, b, 255);
                             quad(px, py + h / 2., w, 1.)
                         }
                     }
@@ -818,6 +862,8 @@ impl Renderer {
             glLoadIdentity();
             glClearColor(16. / 255., 18. / 255., 23. / 255., 1.);
             glClear(0x4000);
+            self.prepare_images(grid);
+            self.draw_images(grid, 0);
             // Image-only screens have no glyphs, text backgrounds or decorations.
             if grid.images.is_empty()
                 || grid.cells.iter().flatten().any(|cell| {
@@ -825,6 +871,8 @@ impl Renderer {
                 })
             {
                 self.draw_text(grid);
+            } else {
+                self.draw_images(grid, 1);
             }
             if grid.cursor_visible {
                 let x = (grid.cursor_x as i32 * self.cell_w) as f32;
@@ -843,7 +891,7 @@ impl Renderer {
                 }
                 glEnd();
             }
-            self.draw_images(grid);
+            self.draw_images(grid, 2);
             glDisable(0x0de1);
             glColor4ub(83, 151, 235, 105);
             glBegin(7);
@@ -1201,6 +1249,10 @@ fn image_replacement_pixels() {
         1,
     );
     assert_eq!(first, next);
+    // A relay may send the older tile last. It must stay underneath.
+    sample(b"\x1b_Ga=p,i=1,c=1,r=1,C=1\x1b\\", [0, 255, 0], 1);
+    sample(b"\x1b_Ga=p,i=1,p=7,c=1,r=1,z=1,C=1\x1b\\", [255, 0, 0], 1);
+    sample(b"\x1b_Ga=d,d=i,i=1,p=7\x1b\\", [0, 255, 0], 1);
     sample(b"\x1b_Ga=d,d=I,i=2\x1b\\", [255, 0, 0], 1);
     sample(
         b"\x1b_Ga=T,f=32,i=3,s=1,v=1,c=1,r=1,C=1;AAD/AA==\x1b\\",
@@ -1208,4 +1260,301 @@ fn image_replacement_pixels() {
         2,
     );
     sample(b"\x1b_Ga=d,d=A\x1b\\", [16, 18, 23], 0);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Requires SDL offscreen GL"]
+fn crop_and_placeholder_pixels() {
+    use crate::kitty::{PLACEHOLDER, diacritic_char};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    unsafe extern "C" {
+        fn glReadPixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, data: *mut c_void);
+    }
+    let mut r = Renderer::new().unwrap();
+    let mut t = crate::terminal::Terminal::new(96, 30, 0);
+    let read_cell = |r: &Renderer, col: i32, row: i32| {
+        let mut pixel = [0u8; 4];
+        let x = col * r.cell_w + r.cell_w / 2;
+        let y = r.height - 1 - (row * r.cell_h + r.cell_h / 2);
+        // SAFETY: one RGBA8 pixel fits in the four-byte buffer.
+        unsafe { glReadPixels(x, y, 1, 1, 0x1908, 0x1401, pixel.as_mut_ptr().cast()) }
+        [pixel[0], pixel[1], pixel[2]]
+    };
+
+    // 1. Source cropping: 2x1 RGB [red, green] -> crop right pixel -> only green shown.
+    t.feed(
+        b"\x1b[?25l\x1b_Ga=T,f=24,i=1,s=2,v=1,x=1,y=0,w=1,h=1,c=1,r=1,C=1,q=2;/wAAAP8A\x1b\\",
+        &mut vec![],
+    );
+    r.paint(&t.grid.visible_snapshot());
+    assert_eq!(read_cell(&r, 0, 0), [0, 255, 0]);
+
+    // Out-of-bounds crop draws nothing.
+    t.feed(
+        b"\x1b_Ga=d,d=i,i=1,q=2\x1b\\\x1b_Ga=p,i=1,x=2,y=0,w=1,h=1,c=1,r=1,C=1,q=2\x1b\\",
+        &mut vec![],
+    );
+    r.paint(&t.grid.visible_snapshot());
+    assert_eq!(read_cell(&r, 0, 0), [16, 18, 23]);
+
+    // 2. Virtual placement + Unicode placeholders: 2x2 RGB [red, green; blue, white].
+    let b64 = STANDARD.encode([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+    let seq = format!(
+        "\x1b_Ga=t,f=24,i=2,s=2,v=2,q=2;{b64}\x1b\\\x1b_Ga=p,U=1,i=2,p=1,c=2,r=2,q=2\x1b\\\
+        \x1b[1;1H\x1b[4;38;5;2;58;5;1m{PLACEHOLDER}{}{}{PLACEHOLDER}\x1b[0m\
+        \x1b[2;1H\x1b[38;5;2;58;5;1m{PLACEHOLDER}{}{}{PLACEHOLDER}\x1b[0m",
+        diacritic_char(0),
+        diacritic_char(0),
+        diacritic_char(1),
+        diacritic_char(0),
+    );
+    t.feed(seq.as_bytes(), &mut vec![]);
+    r.paint(&t.grid.visible_snapshot());
+    assert_eq!(read_cell(&r, 0, 0), [255, 0, 0]);
+    assert_eq!(read_cell(&r, 1, 0), [0, 255, 0]);
+    assert_eq!(read_cell(&r, 0, 1), [0, 0, 255]);
+    assert_eq!(read_cell(&r, 1, 1), [255, 255, 255]);
+
+    // Overwrite top-right cell with an opaque background space -> only that cell changes.
+    t.feed(b"\x1b[1;2H\x1b[48;2;12;34;56m \x1b[0m", &mut vec![]);
+    r.paint(&t.grid.visible_snapshot());
+    assert_eq!(read_cell(&r, 0, 0), [255, 0, 0]);
+    assert_eq!(read_cell(&r, 1, 0), [12, 34, 56]);
+    assert_eq!(read_cell(&r, 0, 1), [0, 0, 255]);
+    assert_eq!(read_cell(&r, 1, 1), [255, 255, 255]);
+
+    // Scroll up 1 row -> bottom row moves to row 0, row 1 becomes default background.
+    t.grid.scroll_up(1);
+    r.paint(&t.grid.visible_snapshot());
+    assert_eq!(read_cell(&r, 0, 0), [0, 0, 255]);
+    assert_eq!(read_cell(&r, 1, 0), [255, 255, 255]);
+    assert_eq!(read_cell(&r, 0, 1), [16, 18, 23]);
+
+    // Delete image -> placeholder cells draw neither image nor glyph/underline.
+    t.feed(b"\x1b_Ga=d,d=I,i=2,q=2\x1b\\", &mut vec![]);
+    r.paint(&t.grid.visible_snapshot());
+    assert_eq!(read_cell(&r, 0, 0), [16, 18, 23]);
+    assert_eq!(read_cell(&r, 1, 0), [16, 18, 23]);
+
+    // 3. Simulated tmux split pane: virtual placement with 32-bit ID in left pane (cols 0..4)
+    //    must never bleed across divider (col 4) into right pane text (cols 5..9).
+    let id: u32 = 0x4100_0001;
+    let red = STANDARD.encode([255, 0, 0]);
+    let mut pane = format!(
+        "\x1b[2J\x1b_Ga=t,f=24,i={id},s=1,v=1,q=2;{red}\x1b\\\x1b_Ga=p,U=1,i={id},p=1,c=4,r=2,q=2\x1b\\"
+    );
+    for row in 0..2 {
+        pane.push_str(&format!(
+            "\x1b[{};1H\x1b[38;2;0;0;1;58;5;1m{PLACEHOLDER}{}{}{}{PLACEHOLDER}{PLACEHOLDER}{PLACEHOLDER}\x1b[0m│\x1b[48;2;0;0;200m    \x1b[0m",
+            row + 1,
+            diacritic_char(row),
+            diacritic_char(0),
+            diacritic_char(0x41),
+        ));
+    }
+    t.feed(pane.as_bytes(), &mut vec![]);
+    r.paint(&t.grid.visible_snapshot());
+    for row in 0..2 {
+        for col in 0..4 {
+            assert_eq!(read_cell(&r, col, row), [255, 0, 0]);
+        }
+        // Divider cell at col 4 has default bg on its left edge and white line at center.
+        let mut px = [0u8; 4];
+        let y = r.height - 1 - (row * r.cell_h + r.cell_h / 2);
+        // SAFETY: one RGBA8 pixel fits in px.
+        unsafe {
+            glReadPixels(
+                4 * r.cell_w + 1,
+                y,
+                1,
+                1,
+                0x1908,
+                0x1401,
+                px.as_mut_ptr().cast(),
+            )
+        }
+        assert_eq!(px[..3], [16, 18, 23]);
+        assert_eq!(read_cell(&r, 4, row), [220, 220, 220]);
+        for col in 5..9 {
+            assert_eq!(read_cell(&r, col, row), [0, 0, 200]);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sdl_key_text_dedup_unit() {
+    let key_ev = |sym: i32, mods: u16, repeat: u8| {
+        let mut ev = [0u8; 64];
+        ev[0..4].copy_from_slice(&0x300u32.to_ne_bytes());
+        ev[12] = 1;
+        ev[13] = repeat;
+        ev[20..24].copy_from_slice(&sym.to_ne_bytes());
+        ev[24..26].copy_from_slice(&mods.to_ne_bytes());
+        ev
+    };
+    let text_ev = |text: &[u8]| {
+        let mut ev = [0u8; 64];
+        ev[0..4].copy_from_slice(&0x303u32.to_ne_bytes());
+        ev[12..12 + text.len()].copy_from_slice(text);
+        ev
+    };
+    let mut suppress = false;
+    let mut out = Vec::new();
+    for ev in [
+        key_ev((1 << 30) + 80, 0x100, 0),
+        key_ev(b'h' as i32, 0x100, 0),
+        text_ev(b"h"),
+        key_ev(b'a' as i32, 0, 0),
+        text_ev(b"a"),
+    ] {
+        assert!(Renderer::decode_key_or_text(
+            &mut suppress,
+            &ev,
+            true,
+            false,
+            &mut out
+        ));
+    }
+    if !cfg!(target_os = "macos") {
+        for ev in [
+            key_ev(b'c' as i32, 0x41, 0),
+            key_ev(b'c' as i32, 0x41, 1),
+            text_ev(b"c"),
+        ] {
+            assert!(Renderer::decode_key_or_text(
+                &mut suppress,
+                &ev,
+                true,
+                false,
+                &mut out
+            ));
+        }
+    }
+    let mut inputs = vec![];
+    let mut copies = 0;
+    for ev in out {
+        match ev {
+            Event::Input(b) => inputs.push(b),
+            Event::Copy => copies += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        inputs,
+        vec![b"\x1b[1;3D".to_vec(), b"\x1bh".to_vec(), b"a".to_vec()]
+    );
+    if !cfg!(target_os = "macos") {
+        assert_eq!(copies, 1);
+    }
+    let mut ext = Vec::new();
+    Renderer::decode_key_or_text(
+        &mut suppress,
+        &key_ev(b'p' as i32, 0x101, 0),
+        false,
+        true,
+        &mut ext,
+    );
+    Renderer::decode_key_or_text(&mut suppress, &text_ev(b"P"), false, true, &mut ext);
+    let ext_inputs: Vec<Vec<u8>> = ext
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Input(b) => Some(b),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ext_inputs, vec![b"\x1b[112;4u".to_vec()]);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Requires SDL offscreen GL and SHELL=/bin/sh"]
+fn sdl_key_events_to_pty() {
+    use std::time::{Duration, Instant};
+    assert_eq!(std::env::var("SHELL").unwrap(), "/bin/sh");
+    let mut r = Renderer::new().unwrap();
+    // Flush startup window events.
+    let _ = r.poll(false, false);
+    // SAFETY: r.window is a valid SDL window owned by r.
+    let win_id = unsafe { SDL_GetWindowID(r.window) };
+
+    let push_key = |scancode: i32, sym: i32, mods: u16, repeat: u8| {
+        let mut raw = [0u64; 8];
+        // SAFETY: 64 aligned bytes cover SDL_Event (56 bytes).
+        unsafe {
+            let ev = std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), 64);
+            ev[0..4].copy_from_slice(&0x300u32.to_ne_bytes());
+            ev[8..12].copy_from_slice(&win_id.to_ne_bytes());
+            ev[12] = 1; // SDL_PRESSED
+            ev[13] = repeat;
+            ev[16..20].copy_from_slice(&scancode.to_ne_bytes());
+            ev[20..24].copy_from_slice(&sym.to_ne_bytes());
+            ev[24..26].copy_from_slice(&mods.to_ne_bytes());
+            assert_eq!(SDL_PushEvent(raw.as_mut_ptr().cast()), 1);
+        }
+    };
+    // 1. SDL_KEYDOWN -> SDL_PollEvent -> keys::encode (both xterm and Kitty keyboard protocol).
+    push_key(80, (1 << 30) + 80, 0x100, 0);
+    push_key(11, b'h' as i32, 0x100, 0);
+    let inputs: Vec<Vec<u8>> = r
+        .poll(true, false)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Input(b) => Some(b),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inputs, vec![b"\x1b[1;3D".to_vec(), b"\x1bh".to_vec()]);
+
+    push_key(19, b'p' as i32, 0x101, 0);
+    let ext: Vec<Vec<u8>> = r
+        .poll(false, true)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Input(b) => Some(b),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ext, vec![b"\x1b[112;4u".to_vec()]);
+
+    // 2. Round-trip encoded SDL key event through a real PTY.
+    let pty = crate::pty::Pty::spawn(80, 24).unwrap();
+    pty.write_all(b"stty raw -echo; head -c 6 | od -An -tx1; exit\n")
+        .unwrap();
+    push_key(80, (1 << 30) + 80, 0x100, 0);
+    for ev in r.poll(true, false) {
+        if let Event::Input(b) = ev {
+            pty.write_all(&b).unwrap();
+        }
+    }
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        let mut pfd = libc::pollfd {
+            fd: pty.master,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll and read operate on the live PTY master.
+        let n = unsafe {
+            if libc::poll(&mut pfd, 1, 100) <= 0 {
+                continue;
+            }
+            libc::read(pty.master, buf.as_mut_ptr().cast(), buf.len())
+        };
+        if n <= 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+        if String::from_utf8_lossy(&out).contains("1b 5b 31 3b 33 44") {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        text.contains("1b 5b 31 3b 33 44"),
+        "expected ESC[1;3D hex dump from PTY, got: {text:?}"
+    );
 }

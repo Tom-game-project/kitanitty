@@ -1,6 +1,7 @@
 mod clipboard;
 mod graphics;
 mod grid;
+mod keys;
 mod kitty;
 mod pty;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -33,6 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let mut pending = false;
         let mut last_frame = Instant::now();
+        let mut removed_at = None;
         let mut input = libc::pollfd {
             fd: reader.master,
             events: libc::POLLIN,
@@ -69,12 +71,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = reader.write_all(&replies);
                     }
                 }
+                // Multiplexers can send deletes before re-transmitting a tile.
+                // Hold the previous complete frame briefly, never past a sync boundary.
+                if std::mem::take(&mut terminal.removed_image) {
+                    removed_at.get_or_insert_with(Instant::now);
+                }
+                if frame_end {
+                    removed_at = None;
+                }
+                let deferred = removed_at.is_some_and(|t| {
+                    t.elapsed()
+                        < Duration::from_millis(if terminal.grid.kitty.receiving() {
+                            80
+                        } else {
+                            16
+                        })
+                });
                 // Publish before parsing another synchronized frame. Coalesce
                 // bursts of ordinary output while always flushing on idle.
                 if pending
+                    && !deferred
                     && !terminal.synchronized
                     && (n <= 0 || frame_end || last_frame.elapsed() >= Duration::from_millis(2))
                 {
+                    removed_at = None;
                     pending = frames_tx
                         .try_send((
                             terminal.grid.visible_snapshot(),
@@ -153,11 +173,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             redraw = true;
         }
 
-        for event in renderer.poll() {
-            if matches!(
-                event,
-                Event::Resize(..) | Event::Input(_) | Event::Arrow(_) | Event::Paste
-            ) {
+        for event in renderer.poll(app_cursor, visible.keyboard_flags != 0) {
+            if matches!(event, Event::Resize(..) | Event::Input(_) | Event::Paste) {
                 redraw |= renderer.selection.clear();
             }
             match event {
@@ -183,9 +200,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Event::Input(bytes) => {
                     outgoing.extend(bytes);
-                }
-                Event::Arrow(letter) => {
-                    outgoing.extend([0x1b, if app_cursor { b'O' } else { b'[' }, letter]);
                 }
                 Event::Mouse {
                     x,

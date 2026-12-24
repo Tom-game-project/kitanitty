@@ -1,14 +1,82 @@
-use crate::{graphics::*, grid::Grid};
+use crate::{
+    graphics::*,
+    grid::{Cell, Color, Grid},
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{Cursor, Read, Write},
     sync::Arc,
 };
 
+pub const PLACEHOLDER: char = '\u{10eeee}';
+pub const MAX_VIRTUAL: usize = 1024;
+
+// Kitty graphics protocol Unicode placeholder diacritics (rowcolumn-diacritics.txt).
+#[rustfmt::skip]
+const DIACRITICS: [char; 297] = [
+    '\u{305}', '\u{30d}', '\u{30e}', '\u{310}', '\u{312}', '\u{33d}', '\u{33e}', '\u{33f}', '\u{346}', '\u{34a}',
+    '\u{34b}', '\u{34c}', '\u{350}', '\u{351}', '\u{352}', '\u{357}', '\u{35b}', '\u{363}', '\u{364}', '\u{365}',
+    '\u{366}', '\u{367}', '\u{368}', '\u{369}', '\u{36a}', '\u{36b}', '\u{36c}', '\u{36d}', '\u{36e}', '\u{36f}',
+    '\u{483}', '\u{484}', '\u{485}', '\u{486}', '\u{487}', '\u{592}', '\u{593}', '\u{594}', '\u{595}', '\u{597}',
+    '\u{598}', '\u{599}', '\u{59c}', '\u{59d}', '\u{59e}', '\u{59f}', '\u{5a0}', '\u{5a1}', '\u{5a8}', '\u{5a9}',
+    '\u{5ab}', '\u{5ac}', '\u{5af}', '\u{5c4}', '\u{610}', '\u{611}', '\u{612}', '\u{613}', '\u{614}', '\u{615}',
+    '\u{616}', '\u{617}', '\u{657}', '\u{658}', '\u{659}', '\u{65a}', '\u{65b}', '\u{65d}', '\u{65e}', '\u{6d6}',
+    '\u{6d7}', '\u{6d8}', '\u{6d9}', '\u{6da}', '\u{6db}', '\u{6dc}', '\u{6df}', '\u{6e0}', '\u{6e1}', '\u{6e2}',
+    '\u{6e4}', '\u{6e7}', '\u{6e8}', '\u{6eb}', '\u{6ec}', '\u{730}', '\u{732}', '\u{733}', '\u{735}', '\u{736}',
+    '\u{73a}', '\u{73d}', '\u{73f}', '\u{740}', '\u{741}', '\u{743}', '\u{745}', '\u{747}', '\u{749}', '\u{74a}',
+    '\u{7eb}', '\u{7ec}', '\u{7ed}', '\u{7ee}', '\u{7ef}', '\u{7f0}', '\u{7f1}', '\u{7f3}', '\u{816}', '\u{817}',
+    '\u{818}', '\u{819}', '\u{81b}', '\u{81c}', '\u{81d}', '\u{81e}', '\u{81f}', '\u{820}', '\u{821}', '\u{822}',
+    '\u{823}', '\u{825}', '\u{826}', '\u{827}', '\u{829}', '\u{82a}', '\u{82b}', '\u{82c}', '\u{82d}', '\u{951}',
+    '\u{953}', '\u{954}', '\u{f82}', '\u{f83}', '\u{f86}', '\u{f87}', '\u{135d}', '\u{135e}', '\u{135f}', '\u{17dd}',
+    '\u{193a}', '\u{1a17}', '\u{1a75}', '\u{1a76}', '\u{1a77}', '\u{1a78}', '\u{1a79}', '\u{1a7a}', '\u{1a7b}', '\u{1a7c}',
+    '\u{1b6b}', '\u{1b6d}', '\u{1b6e}', '\u{1b6f}', '\u{1b70}', '\u{1b71}', '\u{1b72}', '\u{1b73}', '\u{1cd0}', '\u{1cd1}',
+    '\u{1cd2}', '\u{1cda}', '\u{1cdb}', '\u{1ce0}', '\u{1dc0}', '\u{1dc1}', '\u{1dc3}', '\u{1dc4}', '\u{1dc5}', '\u{1dc6}',
+    '\u{1dc7}', '\u{1dc8}', '\u{1dc9}', '\u{1dcb}', '\u{1dcc}', '\u{1dd1}', '\u{1dd2}', '\u{1dd3}', '\u{1dd4}', '\u{1dd5}',
+    '\u{1dd6}', '\u{1dd7}', '\u{1dd8}', '\u{1dd9}', '\u{1dda}', '\u{1ddb}', '\u{1ddc}', '\u{1ddd}', '\u{1dde}', '\u{1ddf}',
+    '\u{1de0}', '\u{1de1}', '\u{1de2}', '\u{1de3}', '\u{1de4}', '\u{1de5}', '\u{1de6}', '\u{1dfe}', '\u{20d0}', '\u{20d1}',
+    '\u{20d4}', '\u{20d5}', '\u{20d6}', '\u{20d7}', '\u{20db}', '\u{20dc}', '\u{20e1}', '\u{20e7}', '\u{20e9}', '\u{20f0}',
+    '\u{2cef}', '\u{2cf0}', '\u{2cf1}', '\u{2de0}', '\u{2de1}', '\u{2de2}', '\u{2de3}', '\u{2de4}', '\u{2de5}', '\u{2de6}',
+    '\u{2de7}', '\u{2de8}', '\u{2de9}', '\u{2dea}', '\u{2deb}', '\u{2dec}', '\u{2ded}', '\u{2dee}', '\u{2def}', '\u{2df0}',
+    '\u{2df1}', '\u{2df2}', '\u{2df3}', '\u{2df4}', '\u{2df5}', '\u{2df6}', '\u{2df7}', '\u{2df8}', '\u{2df9}', '\u{2dfa}',
+    '\u{2dfb}', '\u{2dfc}', '\u{2dfd}', '\u{2dfe}', '\u{2dff}', '\u{a66f}', '\u{a67c}', '\u{a67d}', '\u{a6f0}', '\u{a6f1}',
+    '\u{a8e0}', '\u{a8e1}', '\u{a8e2}', '\u{a8e3}', '\u{a8e4}', '\u{a8e5}', '\u{a8e6}', '\u{a8e7}', '\u{a8e8}', '\u{a8e9}',
+    '\u{a8ea}', '\u{a8eb}', '\u{a8ec}', '\u{a8ed}', '\u{a8ee}', '\u{a8ef}', '\u{a8f0}', '\u{a8f1}', '\u{aab0}', '\u{aab2}',
+    '\u{aab3}', '\u{aab7}', '\u{aab8}', '\u{aabe}', '\u{aabf}', '\u{aac1}', '\u{fe20}', '\u{fe21}', '\u{fe22}', '\u{fe23}',
+    '\u{fe24}', '\u{fe25}', '\u{fe26}', '\u{10a0f}', '\u{10a38}', '\u{1d185}', '\u{1d186}', '\u{1d187}', '\u{1d188}', '\u{1d189}',
+    '\u{1d1aa}', '\u{1d1ab}', '\u{1d1ac}', '\u{1d1ad}', '\u{1d242}', '\u{1d243}', '\u{1d244}',
+];
+
+#[cfg(test)]
+pub fn diacritic_char(index: usize) -> char {
+    DIACRITICS[index]
+}
+
+fn diacritic_index(ch: char) -> Option<usize> {
+    DIACRITICS.binary_search(&ch).ok()
+}
+
+fn color_id(color: Color) -> u32 {
+    match color {
+        Color::Default => 0,
+        Color::Indexed(n) => u32::from(n),
+        Color::Rgb(r, g, b) => (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct VirtualPlacement {
+    image: Arc<Image>,
+    cols: usize,
+    rows: usize,
+    src: [f32; 4],
+    z: i32,
+}
+
 #[derive(Default, Debug)]
 pub struct Kitty {
     stored: HashMap<u32, Arc<Image>>,
+    virtuals: HashMap<(u32, u32), VirtualPlacement>,
     pending: Option<Command>,
     encoded: Vec<u8>,
 }
@@ -18,8 +86,13 @@ struct Command {
     format: u32,
     id: u32,
     pid: u32,
+    z: i32,
     w: usize,
     h: usize,
+    x: usize,
+    y: usize,
+    crop_w: usize,
+    crop_h: usize,
     cols: usize,
     rows: usize,
     more: bool,
@@ -27,6 +100,32 @@ struct Command {
     delete: u8,
     compressed: bool,
     keep: bool,
+    unicode: bool,
+}
+fn crop(image: &Image, c: &Command) -> Option<(usize, usize, [f32; 4])> {
+    if c.x >= image.w || c.y >= image.h {
+        return None;
+    }
+    let avail_w = image.w - c.x;
+    let avail_h = image.h - c.y;
+    let cw = if c.crop_w == 0 {
+        avail_w
+    } else {
+        c.crop_w.min(avail_w)
+    };
+    let ch = if c.crop_h == 0 {
+        avail_h
+    } else {
+        c.crop_h.min(avail_h)
+    };
+    if cw == 0 || ch == 0 {
+        return None;
+    }
+    let u0 = c.x as f32 / image.w as f32;
+    let v0 = c.y as f32 / image.h as f32;
+    let u1 = (c.x + cw) as f32 / image.w as f32;
+    let v1 = (c.y + ch) as f32 / image.h as f32;
+    Some((cw, ch, [u0, v0, u1, v1]))
 }
 fn decode(c: &Command, encoded: &[u8]) -> Option<Arc<Image>> {
     let mut raw = STANDARD.decode(encoded).ok()?;
@@ -80,6 +179,9 @@ impl Kitty {
     pub fn receiving(&self) -> bool {
         self.pending.is_some()
     }
+    pub fn virtual_count(&self) -> usize {
+        self.virtuals.len()
+    }
     pub fn handle(&mut self, g: &mut Grid, data: &[u8], reply: &mut Vec<u8>) -> Option<()> {
         let mut pieces = data.strip_prefix(b"G")?.splitn(2, |&b| b == b';');
         let header = std::str::from_utf8(pieces.next()?).ok()?;
@@ -101,12 +203,18 @@ impl Kitty {
                 "o" => c.compressed = v == "z",
                 "m" => c.more = v == "1",
                 "C" => c.keep = v == "1",
+                "U" => c.unicode = v == "1",
                 "f" => c.format = n()?,
                 "q" => c.quiet = n()?,
                 "i" => c.id = n()?,
+                "z" => c.z = v.parse().ok()?,
                 "p" => c.pid = n()?,
                 "s" => c.w = n()? as usize,
                 "v" => c.h = n()? as usize,
+                "x" => c.x = n()? as usize,
+                "y" => c.y = n()? as usize,
+                "w" => c.crop_w = n()? as usize,
+                "h" => c.crop_h = n()? as usize,
                 "c" => c.cols = n()?.min(65535) as usize,
                 "r" => c.rows = n()?.min(65535) as usize,
                 _ => {}
@@ -147,6 +255,7 @@ impl Kitty {
             match c.delete {
                 0 | b'a' | b'A' => {
                     g.images.retain(|p| p.id == 0);
+                    self.virtuals.clear();
                     if c.delete == b'A' {
                         self.stored.clear()
                     }
@@ -154,7 +263,12 @@ impl Kitty {
                 b'i' | b'I' => {
                     g.images
                         .retain(|p| p.id != c.id || (c.pid != 0 && p.pid != c.pid));
-                    if c.delete == b'I' && !g.images.iter().any(|p| p.id == c.id) {
+                    self.virtuals
+                        .retain(|&(id, pid), _| id != c.id || (c.pid != 0 && pid != c.pid));
+                    if c.delete == b'I'
+                        && !g.images.iter().any(|p| p.id == c.id)
+                        && !self.virtuals.keys().any(|&(id, _)| id == c.id)
+                    {
                         self.stored.remove(&c.id);
                     }
                 }
@@ -171,6 +285,7 @@ impl Kitty {
                 }
                 if c.id != 0 {
                     self.stored.remove(&c.id);
+                    self.virtuals.retain(|&(id, _), _| id != c.id);
                     if self.stored.len() >= 4096
                         || self.stored.values().map(|i| i.pixels.len()).sum::<usize>()
                             + im.pixels.len()
@@ -187,16 +302,54 @@ impl Kitty {
             }
             _ => return None,
         };
-        let w = if c.cols == 0 { image.w } else { c.cols * CW };
-        let h = if c.rows == 0 { image.h } else { c.rows * CH };
+        let Some((cw, ch, src)) = crop(&image, c) else {
+            if c.unicode && c.id != 0 {
+                self.virtuals.remove(&(c.id, c.pid));
+            }
+            return Some(());
+        };
+        if c.unicode {
+            if c.id == 0 {
+                return None;
+            }
+            let (cols, rows) = match (c.cols, c.rows) {
+                (0, 0) => (cw.div_ceil(CW).max(1), ch.div_ceil(CH).max(1)),
+                (cols, 0) => (cols, (cols * CW * ch).div_ceil(cw * CH).max(1)),
+                (0, rows) => ((rows * CH * cw).div_ceil(ch * CW).max(1), rows),
+                (cols, rows) => (cols, rows),
+            };
+            let key = (c.id, c.pid);
+            if !self.virtuals.contains_key(&key) && self.virtuals.len() >= MAX_VIRTUAL {
+                return None;
+            }
+            self.virtuals.insert(
+                key,
+                VirtualPlacement {
+                    image,
+                    cols,
+                    rows,
+                    src,
+                    z: c.z,
+                },
+            );
+            return Some(());
+        }
+        let (w, h) = match (c.cols, c.rows) {
+            (0, 0) => (cw, ch),
+            (cols, 0) => (cols * CW, (cols * CW * ch).div_ceil(cw).max(1)),
+            (0, rows) => ((rows * CH * cw).div_ceil(ch).max(1), rows * CH),
+            (cols, rows) => (cols * CW, rows * CH),
+        };
         g.place(Placement {
             image,
             x: g.cursor_x as i32,
             y: g.cursor_y as i32,
             w,
             h,
+            src,
             id: if c.id == 0 { u32::MAX } else { c.id },
             pid: c.pid,
+            z: c.z,
         });
         if !c.keep {
             for _ in 1..h.div_ceil(CH).min(g.rows + 1) {
@@ -206,9 +359,180 @@ impl Kitty {
         }
         Some(())
     }
+    fn lookup_virtual(&self, id: u32, pid: u32) -> Option<(u32, &VirtualPlacement)> {
+        if pid != 0 {
+            return self.virtuals.get(&(id, pid)).map(|vp| (pid, vp));
+        }
+        if let Some(vp) = self.virtuals.get(&(id, 0)) {
+            return Some((0, vp));
+        }
+        self.virtuals
+            .iter()
+            .filter(|&(&(vid, _), _)| vid == id)
+            .min_by_key(|&(&(_, vpid), _)| vpid)
+            .map(|(&(_, vpid), vp)| (vpid, vp))
+    }
+    pub fn resolve_virtual(&self, cells: &VecDeque<Vec<Cell>>, out: &mut Vec<Placement>) {
+        if self.virtuals.is_empty() {
+            return;
+        }
+        struct Run<'a> {
+            id: u32,
+            pid: u32,
+            x: usize,
+            y: usize,
+            cols: usize,
+            rows: usize,
+            col0: usize,
+            row0: usize,
+            vp: &'a VirtualPlacement,
+        }
+        let emit = |r: Run<'_>, out: &mut Vec<Placement>| {
+            let [vu0, vv0, vu1, vv1] = r.vp.src;
+            let u0 = vu0 + (vu1 - vu0) * (r.col0 as f32 / r.vp.cols as f32);
+            let u1 = vu0 + (vu1 - vu0) * ((r.col0 + r.cols) as f32 / r.vp.cols as f32);
+            let v0 = vv0 + (vv1 - vv0) * (r.row0 as f32 / r.vp.rows as f32);
+            let v1 = vv0 + (vv1 - vv0) * ((r.row0 + r.rows) as f32 / r.vp.rows as f32);
+            out.push(Placement {
+                image: r.vp.image.clone(),
+                x: r.x as i32,
+                y: r.y as i32,
+                w: r.cols * CW,
+                h: r.rows * CH,
+                src: [u0, v0, u1, v1],
+                id: r.id,
+                pid: r.pid,
+                z: r.vp.z,
+            });
+        };
+        let mut active: Vec<Run<'_>> = Vec::new();
+        let mut row_runs: Vec<Run<'_>> = Vec::new();
+        for (y, line) in cells.iter().enumerate() {
+            row_runs.clear();
+            let mut prev: Option<(u32, u32, usize, usize, u8)> = None;
+            for (x, cell) in line.iter().enumerate() {
+                let mut chars = cell.text.chars();
+                if chars.next() != Some(PLACEHOLDER) || cell.style.fg == Color::Default {
+                    prev = None;
+                    continue;
+                }
+                let low_id = color_id(cell.style.fg);
+                let pid_raw = color_id(cell.style.ul);
+                let mut diacs = [None; 3];
+                let mut valid = true;
+                for slot in &mut diacs {
+                    let Some(ch) = chars.next() else {
+                        break;
+                    };
+                    if let Some(idx) = diacritic_index(ch) {
+                        *slot = Some(idx);
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid || chars.next().is_some() {
+                    prev = None;
+                    continue;
+                }
+                let (row, col, msb) = match diacs {
+                    [Some(r), Some(c), m] => {
+                        let Some(m) = m.unwrap_or(0).try_into().ok() else {
+                            prev = None;
+                            continue;
+                        };
+                        (r, c, m)
+                    }
+                    [Some(r), None, None] => {
+                        if let Some((pl, pp, pr, pc, pm)) = prev
+                            && pl == low_id
+                            && pp == pid_raw
+                            && pr == r
+                        {
+                            (r, pc + 1, pm)
+                        } else {
+                            (r, 0, 0)
+                        }
+                    }
+                    [None, None, None] => {
+                        if let Some((pl, pp, pr, pc, pm)) = prev
+                            && pl == low_id
+                            && pp == pid_raw
+                        {
+                            (pr, pc + 1, pm)
+                        } else {
+                            (0, 0, 0)
+                        }
+                    }
+                    _ => {
+                        prev = None;
+                        continue;
+                    }
+                };
+                prev = Some((low_id, pid_raw, row, col, msb));
+                let id = low_id | (u32::from(msb) << 24);
+                if id == 0 {
+                    continue;
+                }
+                let Some((pid, vp)) = self.lookup_virtual(id, pid_raw) else {
+                    continue;
+                };
+                if row >= vp.rows || col >= vp.cols {
+                    continue;
+                }
+                if let Some(last) = row_runs.last_mut()
+                    && last.id == id
+                    && last.pid == pid
+                    && last.row0 == row
+                    && last.x + last.cols == x
+                    && last.col0 + last.cols == col
+                {
+                    last.cols += 1;
+                } else {
+                    row_runs.push(Run {
+                        id,
+                        pid,
+                        x,
+                        y,
+                        cols: 1,
+                        rows: 1,
+                        col0: col,
+                        row0: row,
+                        vp,
+                    });
+                }
+            }
+            let mut next_active = Vec::with_capacity(row_runs.len());
+            for run in row_runs.drain(..) {
+                if let Some(pos) = active.iter().position(|a| {
+                    a.id == run.id
+                        && a.pid == run.pid
+                        && a.x == run.x
+                        && a.cols == run.cols
+                        && a.col0 == run.col0
+                        && a.row0 + a.rows == run.row0
+                        && a.y + a.rows == run.y
+                }) {
+                    let mut merged = active.swap_remove(pos);
+                    merged.rows += 1;
+                    next_active.push(merged);
+                } else {
+                    next_active.push(run);
+                }
+            }
+            for done in active.drain(..) {
+                emit(done, out);
+            }
+            active = next_active;
+        }
+        for done in active {
+            emit(done, out);
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::terminal::Terminal;
     #[test]
     fn chunks_place_delete() {
@@ -262,5 +586,179 @@ mod tests {
         assert_eq!(p.image.pixels, [1, 2, 3, 4, 5, 6]);
         t.feed(b"\x1b[?1049l", &mut r);
         assert!(r.is_empty() && t.grid.images.is_empty() && t.grid.kitty.stored.is_empty());
+    }
+
+    #[test]
+    fn diacritics_are_zero_width_and_placeholder_is_single_width() {
+        use unicode_width::UnicodeWidthChar;
+        assert_eq!(UnicodeWidthChar::width(PLACEHOLDER), Some(1));
+        for ch in DIACRITICS {
+            assert_eq!(
+                UnicodeWidthChar::width(ch).unwrap_or(0),
+                0,
+                "U+{:04X} must be zero width",
+                ch as u32
+            );
+        }
+    }
+
+    #[test]
+    fn crop_source_rect_clamping_and_empty() {
+        let mut t = Terminal::new(10, 4, 0);
+        let mut r = vec![];
+        // 2x1 RGB: red (255,0,0), green (0,255,0)
+        t.feed(
+            b"\x1b_Ga=T,f=24,i=10,s=2,v=1,x=1,y=0,w=1,h=1,c=1,r=1,C=1,q=2;/wAAAP8A\x1b\\",
+            &mut r,
+        );
+        assert_eq!(t.grid.images.len(), 1);
+        assert_eq!(t.grid.images[0].src, [0.5, 0.0, 1.0, 1.0]);
+        // Clamped width past image edge.
+        t.feed(
+            b"\x1b_Ga=p,i=10,p=2,x=1,y=0,w=99,h=99,c=1,r=1,C=1,q=2\x1b\\",
+            &mut r,
+        );
+        assert_eq!(t.grid.images.len(), 2);
+        assert_eq!(t.grid.images[1].src, [0.5, 0.0, 1.0, 1.0]);
+        // Out of bounds produces empty region (no placement added).
+        t.feed(
+            b"\x1b_Ga=p,i=10,p=3,x=2,y=0,w=1,h=1,c=1,r=1,C=1,q=2\x1b\\",
+            &mut r,
+        );
+        assert_eq!(t.grid.images.len(), 2);
+    }
+
+    #[test]
+    fn virtual_placement_lifecycle_and_limit() {
+        let mut t = Terminal::new(10, 4, 0);
+        let mut r = vec![];
+        t.feed(b"\x1b[2;3H", &mut r);
+        t.feed(
+            b"\x1b_Ga=t,f=24,i=7,s=2,v=1,q=2;/wAAAP8A\x1b\\\x1b_Ga=p,U=1,i=7,p=1,c=2,r=1,q=2\x1b\\",
+            &mut r,
+        );
+        // Virtual placement does not touch direct placements or cursor.
+        assert!(t.grid.images.is_empty());
+        assert_eq!((t.grid.cursor_x, t.grid.cursor_y), (2, 1));
+        assert_eq!(t.grid.kitty.virtual_count(), 1);
+        t.feed(b"\x1b_Ga=p,U=1,i=7,p=2,c=1,r=1,q=2\x1b\\", &mut r);
+        assert_eq!(t.grid.kitty.virtual_count(), 2);
+        // Deleting one placement keeps the other and the stored image.
+        t.feed(b"\x1b_Ga=d,d=I,i=7,p=1,q=2\x1b\\", &mut r);
+        assert_eq!(t.grid.kitty.virtual_count(), 1);
+        assert!(t.grid.kitty.stored.contains_key(&7));
+        // Retransmitting the same ID frees old virtual placements.
+        t.feed(b"\x1b_Ga=t,f=24,i=7,s=1,v=1,q=2;/wAA\x1b\\", &mut r);
+        assert_eq!(t.grid.kitty.virtual_count(), 0);
+        assert!(t.grid.kitty.stored.contains_key(&7));
+        // Alternate screen keeps virtual placements isolated and frees them on exit.
+        t.feed(b"\x1b_Ga=p,U=1,i=7,p=1,c=1,r=1,q=2\x1b\\", &mut r);
+        t.feed(
+            b"\x1b[?1049h\x1b_Ga=T,U=1,f=24,i=8,p=1,s=1,v=1,c=1,r=1,q=2;AP8A\x1b\\",
+            &mut r,
+        );
+        assert_eq!(t.grid.kitty.virtual_count(), 1);
+        t.feed(b"\x1b[?1049l", &mut r);
+        assert_eq!(t.grid.kitty.virtual_count(), 1);
+        assert!(t.grid.kitty.stored.contains_key(&7));
+        assert!(!t.grid.kitty.stored.contains_key(&8));
+        // Deleting remaining placement with d=I frees the stored image.
+        t.feed(b"\x1b_Ga=d,d=I,i=7,p=1,q=2\x1b\\", &mut r);
+        assert_eq!(t.grid.kitty.virtual_count(), 0);
+        assert!(t.grid.kitty.stored.is_empty());
+        // Virtual placement limit rejects new keys past MAX_VIRTUAL while allowing replacement.
+        t.feed(b"\x1b_Ga=t,f=24,i=9,s=1,v=1,q=2;/wAA\x1b\\", &mut r);
+        for p in 1..=(MAX_VIRTUAL as u32) {
+            let seq = format!("\x1b_Ga=p,U=1,i=9,p={p},c=1,r=1,q=2\x1b\\");
+            t.feed(seq.as_bytes(), &mut r);
+        }
+        assert_eq!(t.grid.kitty.virtual_count(), MAX_VIRTUAL);
+        let overflow = format!("\x1b_Ga=p,U=1,i=9,p={},c=1,r=1\x1b\\", MAX_VIRTUAL + 1);
+        t.feed(overflow.as_bytes(), &mut r);
+        assert!(String::from_utf8_lossy(&r).contains("EINVAL"));
+        assert_eq!(t.grid.kitty.virtual_count(), MAX_VIRTUAL);
+        r.clear();
+        t.feed(b"\x1b_Ga=p,U=1,i=9,p=1,c=2,r=2\x1b\\", &mut r);
+        assert_eq!(r, b"\x1b_Gi=9;OK\x1b\\");
+    }
+
+    #[test]
+    fn unicode_placeholders_resolve_coalesce_scroll_overwrite_split() {
+        let mut t = Terminal::new(8, 4, 0);
+        let mut r = vec![];
+        // 32-bit image ID with non-zero MSB (0x42 = 66).
+        let id: u32 = 0x4201_0203;
+        let b64 = STANDARD.encode([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+        let setup = format!(
+            "\x1b_Ga=t,f=24,i={id},s=2,v=2,q=2;{b64}\x1b\\\x1b_Ga=p,U=1,i={id},p=1,c=4,r=2,q=2\x1b\\"
+        );
+        t.feed(setup.as_bytes(), &mut r);
+
+        // Emit 4x2 placeholders in left pane (cols 0..4), divider at col 4, text in cols 5..8.
+        // Row 0 writes explicit row, col, MSB diacritics on every cell (like docview.nvim).
+        // Row 1 writes diacritics on col 0 and omits them on cols 1..3, and omits underline color.
+        let mut row0 = String::from("\x1b[1;1H\x1b[38;2;1;2;3m\x1b[58;5;1m");
+        for col in 0..4 {
+            row0.push(PLACEHOLDER);
+            row0.push(diacritic_char(0));
+            row0.push(diacritic_char(col));
+            row0.push(diacritic_char(0x42));
+        }
+        row0.push_str("\x1b[0m│abc");
+        let row1 = format!(
+            "\x1b[2;1H\x1b[38;2;1;2;3m\x1b[59m{PLACEHOLDER}{}{}{}{PLACEHOLDER}{PLACEHOLDER}{PLACEHOLDER}\x1b[0m│def",
+            diacritic_char(1),
+            diacritic_char(0),
+            diacritic_char(0x42),
+        );
+        t.feed(row0.as_bytes(), &mut r);
+        t.feed(row1.as_bytes(), &mut r);
+
+        // Contiguous 4x2 block coalesces into a single Placement covering cols 0..4, rows 0..2.
+        let snap = t.grid.visible_snapshot();
+        assert_eq!(snap.images.len(), 1);
+        let p = &snap.images[0];
+        assert_eq!((p.x, p.y, p.w, p.h, p.id, p.pid), (0, 0, 40, 40, id, 1));
+        assert_eq!(p.src, [0.0, 0.0, 1.0, 1.0]);
+
+        // Overwrite cell (1, 0) with 'X' -> row 0 splits into col 0 (1x1) and cols 2..4 (2x1),
+        // while row 1 stays cols 0..4 (4x1).
+        t.feed(b"\x1b[1;2HX", &mut r);
+        let snap = t.grid.visible_snapshot();
+        assert_eq!(snap.images.len(), 3);
+        assert!(
+            snap.images
+                .iter()
+                .any(|p| (p.x, p.y, p.w, p.h) == (0, 0, 10, 20) && p.src == [0.0, 0.0, 0.25, 0.5])
+        );
+        assert!(
+            snap.images
+                .iter()
+                .any(|p| (p.x, p.y, p.w, p.h) == (2, 0, 20, 20) && p.src == [0.5, 0.0, 1.0, 0.5])
+        );
+        assert!(
+            snap.images
+                .iter()
+                .any(|p| (p.x, p.y, p.w, p.h) == (0, 1, 40, 20) && p.src == [0.0, 0.5, 1.0, 1.0])
+        );
+
+        // Scroll up 1 row: row 1 moves to y=0 with bottom half UV.
+        t.grid.scroll_up(1);
+        let snap = t.grid.visible_snapshot();
+        assert_eq!(snap.images.len(), 1);
+        assert_eq!(
+            (
+                snap.images[0].x,
+                snap.images[0].y,
+                snap.images[0].w,
+                snap.images[0].h
+            ),
+            (0, 0, 40, 20)
+        );
+        assert_eq!(snap.images[0].src, [0.0, 0.5, 1.0, 1.0]);
+
+        // Delete image -> snapshot has no placements even though placeholder text remains.
+        t.feed(format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\").as_bytes(), &mut r);
+        assert!(t.grid.visible_snapshot().images.is_empty());
     }
 }

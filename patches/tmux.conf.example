@@ -1,0 +1,7 @@
+# Minimal tmux configuration for Kitty graphics passthrough and truecolor
+# Append to ~/.tmux.conf or test in a trusted session with:
+#   tmux set -g allow-passthrough on
+
+set -g allow-passthrough on
+set -g default-terminal "tmux-256color"
+set -as terminal-features ",xterm-256color:RGB"

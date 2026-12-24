@@ -13,6 +13,7 @@ pub enum Color {
 pub struct Style {
     pub fg: Color,
     pub bg: Color,
+    pub ul: Color,
     pub dim: bool,
     pub italic: bool,
     pub strike: bool,
@@ -26,6 +27,7 @@ impl Default for Style {
         Self {
             fg: Color::Default,
             bg: Color::Default,
+            ul: Color::Default,
             dim: false,
             italic: false,
             strike: false,
@@ -76,6 +78,8 @@ pub struct Grid {
     pub kitty: crate::kitty::Kitty,
     pub images: Vec<crate::graphics::Placement>,
     pub erase_bg: Color,
+    pub keyboard_flags: u8,
+    pub keyboard_stack: arrayvec::ArrayVec<u8, 16>,
     pub cursor_shape: u8,
     pub autowrap: bool,
     pub origin: bool,
@@ -89,6 +93,8 @@ pub struct Grid {
 }
 impl Grid {
     pub fn visible_snapshot(&self) -> Self {
+        let mut images = self.images.clone();
+        self.kitty.resolve_virtual(&self.cells, &mut images);
         Self {
             cols: self.cols,
             rows: self.rows,
@@ -96,8 +102,10 @@ impl Grid {
             cursor_x: self.cursor_x,
             cursor_y: self.cursor_y,
             kitty: Default::default(),
-            images: self.images.clone(),
+            images,
             erase_bg: self.erase_bg,
+            keyboard_flags: self.keyboard_flags,
+            keyboard_stack: Default::default(),
             cursor_shape: self.cursor_shape,
             autowrap: self.autowrap,
             origin: self.origin,
@@ -122,6 +130,8 @@ impl Grid {
             kitty: Default::default(),
             images: vec![],
             erase_bg: Color::Default,
+            keyboard_flags: 0,
+            keyboard_stack: Default::default(),
             cursor_shape: 0,
             autowrap: true,
             origin: false,
@@ -157,6 +167,7 @@ impl Grid {
         self.dirty.fill(true);
     }
     pub fn clear(&mut self) {
+        self.kitty = Default::default();
         self.images.clear();
         for row in &mut self.cells {
             row.fill(Cell::default());

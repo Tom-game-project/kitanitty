@@ -134,8 +134,10 @@ pub fn draw(grid: &mut Grid, data: &[u8]) -> Option<()> {
         y: grid.cursor_y as i32,
         w,
         h,
+        src: FULL_SRC,
         id: 0,
         pid: 0,
+        z: 0,
     });
     for _ in 1..h.div_ceil(CH) {
         grid.linefeed()
