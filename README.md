@@ -88,6 +88,19 @@ For an optional Linux integration test, run this in the kitanitty repository wit
 SHELL=/bin/sh SDL_VIDEODRIVER=offscreen TUILAND_BIN_DIR="$HOME/subject/tuiland/target/release" cargo test tuiland_smoke -- --ignored
 ```
 
+## Image performance checks
+
+For video in a Zellij floating pane, compare the same client and window size inside and outside Zellij. Use `TUILAND_STATS=1 tuiland -p kitty-direct -s 800x450 --fps 30 <client>` in each case and compare the send times printed on exit. Zellij can spend substantial time decoding and re-encoding images. Keep the protocol and client workload identical for this comparison.
+
+The in-process replay below cannot detect slowdowns from PTY scheduling. For end-to-end checks, also measure a PTY producer writing frames and waiting for a reply after the terminal swaps buffers.
+
+To replay captures, put raw Kitty and Sixel terminal output in `kitty.frames` and `sixel.frames` under one directory. Each frame must end with the synchronized output marker `ESC [ ? 2026 l`. Set `KT_FRAMES` to the directory. The benchmark expects a 96 by 30 character grid and reports per-frame parsing, snapshot and OpenGL completion times. It excludes PTY transport, disk reads and window presentation.
+
+```sh
+SDL_VIDEODRIVER=offscreen cargo test --release image_replay -- --ignored --nocapture
+SDL_VIDEODRIVER=offscreen cargo test image_replacement_pixels -- --ignored
+```
+
 ## Current limits
 
 Kitty supports direct RGB, RGBA and PNG transfers with optional zlib compression, placement by ID, and deletion by ID or all. File transfers, cropping and Unicode placeholders are unsupported. Sixel supports RGB palette definitions, repeats and transparent backgrounds. Images are limited to 8192 pixels per axis and 64 MiB decoded. Images scroll off the visible grid without being retained in scrollback. Each published snapshot redraws the visible grid. GPU instancing and dirty row uploads are pending.

@@ -1,7 +1,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::grid::Grid;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::{CStr, CString, c_char, c_int, c_void},
     ptr,
 };
@@ -198,6 +198,45 @@ pub enum Event {
         shift: bool,
     },
 }
+struct Texture {
+    name: u32,
+    size: (usize, usize),
+}
+#[derive(Default)]
+struct ImageBatch {
+    covered: HashSet<(i32, i32, usize, usize)>,
+    visible: Vec<usize>,
+    live: HashSet<u64>,
+    retired: Vec<Texture>,
+    upload: Vec<[u8; 4]>,
+}
+impl ImageBatch {
+    fn prepare(&mut self, grid: &Grid, width: i32, height: i32) {
+        self.covered.clear();
+        self.live.clear();
+        self.visible.clear();
+        for (index, p) in grid.images.iter().enumerate().rev() {
+            let x = p.x * crate::graphics::CW as i32;
+            let y = p.y * crate::graphics::CH as i32;
+            let rect = (x, y, p.w, p.h);
+            if x >= width
+                || y >= height
+                || x + p.w as i32 <= 0
+                || y + p.h as i32 <= 0
+                || self.covered.contains(&rect)
+            {
+                continue;
+            }
+            // A newer RGB tile hides an older tile with the same bounds.
+            // Keep both placements so deletion can reveal the older one.
+            if p.image.rgb {
+                self.covered.insert(rect);
+            }
+            self.live.insert(p.image.key);
+            self.visible.push(index);
+        }
+    }
+}
 pub struct Renderer {
     pub selection: crate::clipboard::Selection,
     window: *mut c_void,
@@ -205,7 +244,8 @@ pub struct Renderer {
     library: *mut c_void,
     face: *mut FtFace,
     fallbacks: Vec<*mut FtFace>,
-    images: HashMap<u64, u32>,
+    images: HashMap<u64, Texture>,
+    batch: ImageBatch,
     texture: u32,
     glyphs: HashMap<char, Glyph>,
     atlas_x: i32,
@@ -348,6 +388,7 @@ impl Renderer {
                 selection: Default::default(),
                 fallbacks,
                 images: HashMap::new(),
+                batch: ImageBatch::default(),
                 texture,
                 glyphs: HashMap::new(),
                 atlas_x: 0,
@@ -539,24 +580,71 @@ impl Renderer {
         }
     }
     fn draw_images(&mut self, grid: &Grid) {
-        // SAFETY: this thread owns the current context. Image::new validates RGBA lengths.
+        if self.images.is_empty() && grid.images.is_empty() {
+            return;
+        }
+        let batch = &mut self.batch;
+        batch.prepare(grid, self.width, self.height);
+        // Reuse only within this paint. No spare GPU storage survives a frame.
+        for (_, tex) in self.images.extract_if(|key, _| !batch.live.contains(key)) {
+            batch.retired.push(tex);
+        }
+        // SAFETY: this thread owns the current context. Image::new validates pixel lengths.
         unsafe {
-            self.images.retain(|key, t| {
-                if grid.images.iter().any(|p| p.image.key == *key) {
-                    true
-                } else {
-                    glDeleteTextures(1, t);
-                    false
-                }
-            });
             glEnable(0x0de1);
             glColor4ub(255, 255, 255, 255);
-            for p in &grid.images {
+            let mut blending = true;
+            for &index in batch.visible.iter().rev() {
+                let p = &grid.images[index];
                 let im = &p.image;
+                let needs_blend = !im.rgb;
+                if blending != needs_blend {
+                    if im.rgb {
+                        glDisable(0x0be2)
+                    } else {
+                        glEnable(0x0be2)
+                    }
+                    blending = needs_blend;
+                }
                 let tex = self.images.entry(im.key).or_insert_with(|| {
-                    let mut t = 0;
-                    glGenTextures(1, &mut t);
-                    glBindTexture(0x0de1, t);
+                    let size = (im.w, im.h);
+                    // Keep RGB compact in snapshots. Convert one tile at a time for
+                    // the driver's native four-byte upload path.
+                    let (format, pixels) = if im.rgb && im.w * im.h > 1024 * 1024 {
+                        // Large images go directly to GL to bound staging memory.
+                        (0x1907, im.pixels.as_ptr().cast())
+                    } else if im.rgb {
+                        batch.upload.clear();
+                        batch.upload.extend(
+                            im.pixels
+                                .as_chunks::<3>()
+                                .0
+                                .iter()
+                                .map(|&[r, g, b]| [r, g, b, 255]),
+                        );
+                        (0x1908, batch.upload.as_ptr().cast())
+                    } else {
+                        (0x1908, im.pixels.as_ptr().cast())
+                    };
+                    if let Some(i) = batch.retired.iter().rposition(|t| t.size == size) {
+                        let tex = batch.retired.swap_remove(i);
+                        glBindTexture(0x0de1, tex.name);
+                        glTexSubImage2D(
+                            0x0de1,
+                            0,
+                            0,
+                            0,
+                            im.w as i32,
+                            im.h as i32,
+                            format,
+                            0x1401,
+                            pixels,
+                        );
+                        return tex;
+                    }
+                    let mut name = 0;
+                    glGenTextures(1, &mut name);
+                    glBindTexture(0x0de1, name);
                     for param in [0x2800, 0x2801] {
                         glTexParameteri(0x0de1, param, 0x2600)
                     }
@@ -567,13 +655,13 @@ impl Renderer {
                         im.w as i32,
                         im.h as i32,
                         0,
-                        0x1908,
+                        format,
                         0x1401,
-                        im.rgba.as_ptr().cast(),
+                        pixels,
                     );
-                    t
+                    Texture { name, size }
                 });
-                glBindTexture(0x0de1, *tex);
+                glBindTexture(0x0de1, tex.name);
                 glBegin(7);
                 for (u, v) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
                     glTexCoord2f(u, v);
@@ -584,6 +672,15 @@ impl Renderer {
                 }
                 glEnd();
             }
+            if !blending {
+                glEnable(0x0be2)
+            }
+            if grid.images.is_empty() || batch.upload.capacity() > 1024 * 1024 {
+                batch.upload = Vec::new();
+            }
+            for tex in batch.retired.drain(..) {
+                glDeleteTextures(1, &tex.name)
+            }
             glDisable(0x0de1);
         }
     }
@@ -592,17 +689,9 @@ impl Renderer {
         // SAFETY: this renderer owns the SDL window and current GL context.
         unsafe { SDL_GL_SwapWindow(self.window) }
     }
-    fn paint(&mut self, grid: &Grid) {
-        // SAFETY: valid current GL context on this thread.
+    fn draw_text(&mut self, grid: &Grid) {
+        // SAFETY: paint has made the window context current on this thread.
         unsafe {
-            glViewport(0, 0, self.width, self.height);
-            glMatrixMode(0x1701);
-            glLoadIdentity();
-            glOrtho(0.0, self.width as f64, self.height as f64, 0.0, -1.0, 1.0);
-            glMatrixMode(0x1700);
-            glLoadIdentity();
-            glClearColor(16. / 255., 18. / 255., 23. / 255., 1.);
-            glClear(0x4000);
             glDisable(0x0de1);
             glBegin(7);
             for (y, row) in grid.cells.iter().enumerate() {
@@ -716,6 +805,27 @@ impl Renderer {
                 }
             }
             glEnd();
+        }
+    }
+    fn paint(&mut self, grid: &Grid) {
+        // SAFETY: valid current GL context on this thread.
+        unsafe {
+            glViewport(0, 0, self.width, self.height);
+            glMatrixMode(0x1701);
+            glLoadIdentity();
+            glOrtho(0.0, self.width as f64, self.height as f64, 0.0, -1.0, 1.0);
+            glMatrixMode(0x1700);
+            glLoadIdentity();
+            glClearColor(16. / 255., 18. / 255., 23. / 255., 1.);
+            glClear(0x4000);
+            // Image-only screens have no glyphs, text backgrounds or decorations.
+            if grid.images.is_empty()
+                || grid.cells.iter().flatten().any(|cell| {
+                    !cell.text.is_empty() || cell.style != crate::grid::Style::default()
+                })
+            {
+                self.draw_text(grid);
+            }
             if grid.cursor_visible {
                 let x = (grid.cursor_x as i32 * self.cell_w) as f32;
                 let y = (grid.cursor_y as i32 * self.cell_h) as f32;
@@ -787,7 +897,7 @@ impl Drop for Renderer {
     fn drop(&mut self) {
         unsafe {
             for t in self.images.values() {
-                glDeleteTextures(1, t)
+                glDeleteTextures(1, &t.name)
             }
             glDeleteTextures(1, &self.texture);
             for &face in &self.fallbacks {
@@ -994,4 +1104,108 @@ fn pane_pixels() {
     }
     assert_eq!(pixel(12, 65), [220, 220, 220, 255]);
     assert_eq!(pixel(40, 65), [36, 114, 200, 255]);
+}
+
+/// Replay a capture of synchronized output, excluding disk and PTY wait time.
+#[test]
+#[ignore = "Requires KT_FRAMES with kitty.frames and sixel.frames and an OpenGL context"]
+fn image_replay() {
+    use std::time::{Duration, Instant};
+    unsafe extern "C" {
+        fn glFinish();
+    }
+    let dir = std::path::PathBuf::from(std::env::var_os("KT_FRAMES").unwrap());
+    let mut renderer = Renderer::new().unwrap();
+    for mode in ["kitty", "sixel"] {
+        let input = std::fs::read(dir.join(format!("{mode}.frames"))).unwrap();
+        let end = b"\x1b[?2026l";
+        let mut frames = vec![];
+        let mut rest = &input[..];
+        while let Some(i) = rest.windows(end.len()).position(|s| s == end) {
+            let (frame, tail) = rest.split_at(i + end.len());
+            frames.push(frame);
+            rest = tail;
+        }
+        assert!(!frames.is_empty());
+        let mut runs = Vec::new();
+        for _ in 0..11 {
+            let mut term = crate::terminal::Terminal::new(96, 30, 0);
+            let mut replies = vec![];
+            let mut parse = Duration::ZERO;
+            let mut paint = Duration::ZERO;
+            for frame in &frames {
+                let start = Instant::now();
+                for chunk in frame.chunks(65536) {
+                    term.feed(chunk, &mut replies)
+                }
+                assert!(!term.synchronized && !term.grid.images.is_empty());
+                let snapshot = term.grid.visible_snapshot();
+                parse += start.elapsed();
+                let start = Instant::now();
+                renderer.paint(&snapshot);
+                // SAFETY: the renderer owns the current GL context.
+                unsafe { glFinish() }
+                paint += start.elapsed();
+            }
+            runs.push((parse, paint));
+        }
+        runs.remove(0);
+        runs.sort_by_key(|(a, b)| *a + *b);
+        let (parse, paint) = runs[5];
+        let count = frames.len() as u32;
+        eprintln!(
+            "{mode} ({count} frames): parse+snapshot {:?}, paint+finish {:?}, total {:?} per frame",
+            parse / count,
+            paint / count,
+            (parse + paint) / count
+        );
+    }
+}
+
+#[test]
+#[ignore = "Requires SDL offscreen GL"]
+fn image_replacement_pixels() {
+    unsafe extern "C" {
+        fn glReadPixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, data: *mut c_void);
+    }
+    let mut r = Renderer::new().unwrap();
+    let mut t = crate::terminal::Terminal::new(96, 30, 0);
+    let mut sample = |seq: &[u8], expected: [u8; 3], count: usize| {
+        t.feed(seq, &mut vec![]);
+        r.paint(&t.grid);
+        assert_eq!(r.images.len(), count);
+        let mut pixel = [0u8; 4];
+        // SAFETY: read one RGBA8 pixel from the current context.
+        unsafe {
+            glReadPixels(
+                2,
+                r.height - 3,
+                1,
+                1,
+                0x1908,
+                0x1401,
+                pixel.as_mut_ptr().cast(),
+            )
+        }
+        assert_eq!(pixel[..3], expected);
+        r.images.values().next().map(|tex| tex.name)
+    };
+    let first = sample(
+        b"\x1b[?25l\x1b_Ga=T,f=24,i=1,s=1,v=1,c=1,r=1,C=1;/wAA\x1b\\",
+        [255, 0, 0],
+        1,
+    );
+    let next = sample(
+        b"\x1b_Ga=T,f=24,i=2,s=1,v=1,c=1,r=1,C=1;AP8A\x1b\\",
+        [0, 255, 0],
+        1,
+    );
+    assert_eq!(first, next);
+    sample(b"\x1b_Ga=d,d=I,i=2\x1b\\", [255, 0, 0], 1);
+    sample(
+        b"\x1b_Ga=T,f=32,i=3,s=1,v=1,c=1,r=1,C=1;AAD/AA==\x1b\\",
+        [255, 0, 0],
+        2,
+    );
+    sample(b"\x1b_Ga=d,d=A\x1b\\", [16, 18, 23], 0);
 }

@@ -13,8 +13,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use render::{Event, Renderer};
     use std::{
         sync::{Arc, mpsc},
-        time::Duration,
+        time::{Duration, Instant},
     };
+    use terminal::Update;
     let mut renderer = Renderer::new()?;
     let cols = (renderer.width / renderer.cell_w).max(1) as usize;
     let rows = (renderer.height / renderer.cell_h).max(1) as usize;
@@ -31,6 +32,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             libc::fcntl(reader.master, libc::F_SETFL, libc::O_NONBLOCK);
         }
         let mut pending = false;
+        let mut last_frame = Instant::now();
+        let mut input = libc::pollfd {
+            fd: reader.master,
+            events: libc::POLLIN,
+            revents: 0,
+        };
         loop {
             while let Ok((cols, rows)) = resize_rx.try_recv() {
                 terminal.resize(cols, rows);
@@ -38,16 +45,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             // SAFETY: buf is writable and master is a valid PTY descriptor.
             let n = unsafe { libc::read(reader.master, buf.as_mut_ptr().cast(), buf.len()) };
-            if n > 0 {
-                replies.clear();
-                terminal.feed(&buf[..n as usize], &mut replies);
-                if !replies.is_empty() {
-                    let _ = reader.write_all(&replies);
-                }
-                pending = true;
-            } else if n == 0 {
+            if n == 0 {
                 break;
-            } else {
+            }
+            if n < 0 {
                 let error = std::io::Error::last_os_error();
                 if error.kind() != std::io::ErrorKind::WouldBlock
                     && error.kind() != std::io::ErrorKind::Interrupted
@@ -55,22 +56,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     break;
                 }
             }
-            if pending
-                && !terminal.synchronized
-                && frames_tx
-                    .try_send((
-                        terminal.grid.visible_snapshot(),
-                        terminal.app_cursor,
-                        terminal.mouse_mode,
-                        terminal.mouse_sgr,
-                        terminal.bracketed_paste,
-                    ))
-                    .is_ok()
-            {
-                pending = false;
+            let mut bytes = &buf[..n.max(0) as usize];
+            loop {
+                let mut frame_end = false;
+                if !bytes.is_empty() {
+                    replies.clear();
+                    let (used, changed) = terminal.feed_frame(bytes, &mut replies);
+                    bytes = &bytes[used..];
+                    pending |= changed != Update::Unchanged;
+                    frame_end = changed == Update::FrameEnd;
+                    if !replies.is_empty() {
+                        let _ = reader.write_all(&replies);
+                    }
+                }
+                // Publish before parsing another synchronized frame. Coalesce
+                // bursts of ordinary output while always flushing on idle.
+                if pending
+                    && !terminal.synchronized
+                    && (n <= 0 || frame_end || last_frame.elapsed() >= Duration::from_millis(2))
+                {
+                    pending = frames_tx
+                        .try_send((
+                            terminal.grid.visible_snapshot(),
+                            terminal.app_cursor,
+                            terminal.mouse_mode,
+                            terminal.mouse_sgr,
+                            terminal.bracketed_paste,
+                        ))
+                        .is_err();
+                    last_frame = Instant::now();
+                }
+                if bytes.is_empty() {
+                    break;
+                }
             }
             if n <= 0 {
-                std::thread::sleep(Duration::from_millis(2));
+                // A video frame can span hundreds of PTY reads. Wake on data
+                // instead of sleeping between fragments. Bound resize latency.
+                let timeout = if pending && !terminal.synchronized {
+                    1
+                } else {
+                    8
+                };
+                // SAFETY: the reader keeps the master open for this poll.
+                if unsafe { libc::poll(&mut input, 1, timeout) } < 0
+                    && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                {
+                    break;
+                }
             }
         }
     });
@@ -82,7 +115,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut outgoing = std::collections::VecDeque::<u8>::new();
     loop {
         let mut redraw = false;
-        let mut latest = None;
+        // A new frame wakes the UI immediately. Poll SDL at least every 2 ms.
+        let wait = if outgoing.is_empty() {
+            Duration::from_millis(2)
+        } else {
+            Duration::from_millis(1)
+        };
+        let mut latest = match frames_rx.recv_timeout(wait) {
+            Ok(frame) => Some(frame),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        };
         loop {
             match frames_rx.try_recv() {
                 Ok(frame) => latest = Some(frame),
@@ -214,7 +257,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if redraw {
             renderer.draw(&visible);
         }
-        std::thread::sleep(Duration::from_millis(2));
     }
 }
 

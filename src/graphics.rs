@@ -14,19 +14,23 @@ pub struct Image {
     pub key: u64,
     pub w: usize,
     pub h: usize,
-    pub rgba: Vec<u8>,
+    pub pixels: Vec<u8>,
+    pub rgb: bool,
 }
 impl Image {
-    pub fn new(w: usize, h: usize, rgba: Vec<u8>) -> Option<Arc<Self>> {
+    pub fn new(w: usize, h: usize, pixels: Vec<u8>) -> Option<Arc<Self>> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        if size(w, h)? != rgba.len() {
+        let len = size(w, h)?;
+        let rgb = pixels.len() == len / 4 * 3;
+        if !rgb && pixels.len() != len {
             return None;
         }
         Some(Arc::new(Self {
             key: NEXT.fetch_add(1, Ordering::Relaxed),
             w,
             h,
-            rgba,
+            pixels,
+            rgb,
         }))
     }
 }
@@ -50,9 +54,9 @@ impl crate::grid::Grid {
                     p.pid != 0 && p.pid == old.pid
                 })
         });
-        let mut bytes: usize = self.images.iter().map(|a| a.image.rgba.len()).sum();
-        while self.images.len() >= 1024 || bytes + p.image.rgba.len() > 2 * LIMIT {
-            bytes -= self.images.remove(0).image.rgba.len();
+        let mut bytes: usize = self.images.iter().map(|a| a.image.pixels.len()).sum();
+        while self.images.len() >= 1024 || bytes + p.image.pixels.len() > 2 * LIMIT {
+            bytes -= self.images.remove(0).image.pixels.len();
         }
         self.images.push(p);
     }

@@ -9,7 +9,8 @@ use std::{
 #[derive(Default, Debug)]
 pub struct Kitty {
     stored: HashMap<u32, Arc<Image>>,
-    pending: Option<(Command, Vec<u8>)>,
+    pending: Option<Command>,
+    encoded: Vec<u8>,
 }
 #[derive(Debug, Default)]
 struct Command {
@@ -27,7 +28,7 @@ struct Command {
     compressed: bool,
     keep: bool,
 }
-fn decode(c: &Command, encoded: Vec<u8>) -> Option<Arc<Image>> {
+fn decode(c: &Command, encoded: &[u8]) -> Option<Arc<Image>> {
     let mut raw = STANDARD.decode(encoded).ok()?;
     if c.compressed {
         let mut dst = Vec::new();
@@ -62,7 +63,7 @@ fn decode(c: &Command, encoded: Vec<u8>) -> Option<Arc<Image>> {
     if raw.len() != len / 4 * channels {
         return None;
     }
-    if channels == 4 {
+    if matches!(channels, 3 | 4) {
         return Image::new(w, h, raw);
     }
     let mut rgba = Vec::with_capacity(len);
@@ -70,18 +71,21 @@ fn decode(c: &Command, encoded: Vec<u8>) -> Option<Arc<Image>> {
         rgba.extend_from_slice(&match *p {
             [g] => [g, g, g, 255],
             [g, a] => [g, g, g, a],
-            [r, g, b] => [r, g, b, 255],
             _ => return None,
         });
     }
     Image::new(w, h, rgba)
 }
 impl Kitty {
+    pub fn receiving(&self) -> bool {
+        self.pending.is_some()
+    }
     pub fn handle(&mut self, g: &mut Grid, data: &[u8], reply: &mut Vec<u8>) -> Option<()> {
         let mut pieces = data.strip_prefix(b"G")?.splitn(2, |&b| b == b';');
         let header = std::str::from_utf8(pieces.next()?).ok()?;
         let body = pieces.next().unwrap_or_default();
-        let (mut c, mut buf) = self.pending.take().unwrap_or_default();
+        let mut buf = std::mem::take(&mut self.encoded);
+        let mut c = self.pending.take().unwrap_or_default();
         if header.contains("a=") {
             c = Command::default();
             buf.clear()
@@ -111,12 +115,23 @@ impl Kitty {
         if buf.len() + body.len() > LIMIT * 4 / 3 + 4 {
             return None;
         }
-        buf.extend_from_slice(body);
         if c.more {
-            self.pending = Some((c, buf));
+            buf.extend_from_slice(body);
+            self.pending = Some(c);
+            self.encoded = buf;
             return Some(());
         }
-        let ok = self.apply(g, &c, buf).is_some();
+        let encoded = if buf.is_empty() {
+            body
+        } else {
+            buf.extend_from_slice(body);
+            &buf
+        };
+        let ok = self.apply(g, &c, encoded).is_some();
+        if buf.capacity() <= 2 << 20 {
+            buf.clear();
+            self.encoded = buf;
+        }
         if c.id != 0 && c.action != b'd' && (c.quiet == 0 || (!ok && c.quiet == 1)) {
             let _ = write!(
                 reply,
@@ -127,7 +142,7 @@ impl Kitty {
         }
         Some(())
     }
-    fn apply(&mut self, g: &mut Grid, c: &Command, buf: Vec<u8>) -> Option<()> {
+    fn apply(&mut self, g: &mut Grid, c: &Command, buf: &[u8]) -> Option<()> {
         if c.action == b'd' {
             match c.delete {
                 0 | b'a' | b'A' => {
@@ -157,7 +172,8 @@ impl Kitty {
                 if c.id != 0 {
                     self.stored.remove(&c.id);
                     if self.stored.len() >= 4096
-                        || self.stored.values().map(|i| i.rgba.len()).sum::<usize>() + im.rgba.len()
+                        || self.stored.values().map(|i| i.pixels.len()).sum::<usize>()
+                            + im.pixels.len()
                             > LIMIT * 2
                     {
                         return None;
@@ -200,10 +216,7 @@ mod tests {
         let mut r = vec![];
         for b in b"\x1b_Ga=t,i=3,f=24,s=2,v=1,m=1,q=2;/wAA\x1b\\\x1b_Gm=0;AP8A\x1b\\\x1b_Ga=p,i=3,p=1,C=1,q=2\x1b\\"{t.feed(&[*b],&mut r)}
         assert!(r.is_empty());
-        assert_eq!(
-            t.grid.images[0].image.rgba,
-            [255, 0, 0, 255, 0, 255, 0, 255]
-        );
+        assert_eq!(t.grid.images[0].image.pixels, [255, 0, 0, 0, 255, 0]);
         t.feed(b"\x1b_Ga=d,d=I,i=3\x1b\\", &mut r);
         assert!(t.grid.images.is_empty());
         assert!(t.grid.kitty.stored.is_empty());
@@ -246,7 +259,7 @@ mod tests {
         assert_eq!(t.grid.images.len(), 1);
         let p = &t.grid.images[0];
         assert_eq!((p.x, p.y, p.id), (2, 1, 2));
-        assert_eq!(p.image.rgba, [1, 2, 3, 255, 4, 5, 6, 255]);
+        assert_eq!(p.image.pixels, [1, 2, 3, 4, 5, 6]);
         t.feed(b"\x1b[?1049l", &mut r);
         assert!(r.is_empty() && t.grid.images.is_empty() && t.grid.kitty.stored.is_empty());
     }

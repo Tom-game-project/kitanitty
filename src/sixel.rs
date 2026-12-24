@@ -70,15 +70,16 @@ fn pass(mut s: &[u8], mut dst: Option<(&mut [u8], usize)>) -> Option<(usize, usi
         w = w.max(x + count);
         h = h.max(y + 6);
         if let Some((pixels, stride)) = &mut dst {
-            for bit in 0..6 {
-                if (b - 63) & (1 << bit) == 0 {
-                    continue;
-                }
+            if x + count > *stride {
+                return None;
+            }
+            let mut mask = b - 63;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
                 let i = ((y + bit) * *stride + x) * 4;
                 if let Some(line) = pixels.get_mut(i..i + count * 4) {
-                    for px in line.as_chunks_mut::<4>().0 {
-                        px.copy_from_slice(&palette[color]);
-                    }
+                    line.as_chunks_mut::<4>().0.fill(palette[color]);
                 }
             }
         }
@@ -86,6 +87,18 @@ fn pass(mut s: &[u8], mut dst: Option<(&mut [u8], usize)>) -> Option<(usize, usi
     }
     Some((w, if declared > 0 { declared } else { h }))
 }
+fn raster(s: &[u8]) -> Option<(usize, usize)> {
+    let mut rest = s.strip_prefix(b"\"")?;
+    for _ in 0..2 {
+        number(&mut rest)?;
+        rest = rest.strip_prefix(b";")?;
+    }
+    let w = number(&mut rest)?;
+    rest = rest.strip_prefix(b";")?;
+    let h = number(&mut rest)?;
+    (w != 0 && h != 0).then_some((w, h))
+}
+
 pub fn draw(grid: &mut Grid, data: &[u8]) -> Option<()> {
     let q = data.iter().position(|&b| b == b'q')?;
     if !data[..q].iter().all(|b| b.is_ascii_digit() || *b == b';') {
@@ -93,14 +106,28 @@ pub fn draw(grid: &mut Grid, data: &[u8]) -> Option<()> {
     }
     let transparent = data[..q].split(|&b| b == b';').nth(1) == Some(&b"1"[..]);
     let s = &data[q + 1..];
-    let (w, h) = pass(s, None)?;
-    let mut rgba = vec![0; size(w, h)?];
-    if !transparent {
-        for a in rgba.iter_mut().skip(3).step_by(4) {
-            *a = 255
+    // Most producers declare the raster dimensions. Fall back to
+    // measurement for omitted dimensions or a raster wider than advertised.
+    let declared = raster(s);
+    let (w, h) = declared.or_else(|| pass(s, None))?;
+    let decode = |w, h| {
+        let mut rgba = vec![0; size(w, h)?];
+        if !transparent {
+            rgba.as_chunks_mut::<4>().0.fill([0, 0, 0, 255]);
         }
-    }
-    pass(s, Some((&mut rgba, w)))?;
+        if pass(s, Some((&mut rgba, w)))? != (w, h) {
+            return None;
+        }
+        Some((w, h, rgba))
+    };
+    let (w, h, rgba) = decode(w, h).or_else(|| {
+        declared?;
+        let measured = pass(s, None)?;
+        if measured == (w, h) {
+            return None;
+        }
+        decode(measured.0, measured.1)
+    })?;
     grid.place(Placement {
         image: Image::new(w, h, rgba)?,
         x: grid.cursor_x as i32,
@@ -124,9 +151,20 @@ mod tests {
         draw(&mut g, b"0;1q#2;2;100;0;0!3@").unwrap();
         let p = &g.images[0];
         assert_eq!(p.w, 3);
-        assert_eq!(&p.image.rgba[8..16], &[255, 0, 0, 255, 0, 0, 0, 0]);
+        assert_eq!(&p.image.pixels[8..16], &[255, 0, 0, 255, 0, 0, 0, 0]);
         g.scroll_up(1);
         assert!(g.images.is_empty());
+    }
+    #[test]
+    fn raster_and_fallback_match() {
+        let mut g = Grid::new(5, 3, 0);
+        for width in [3, 1] {
+            let data = format!("0;1q\"1;1;{width};2#1;2;0;100;0!3~");
+            draw(&mut g, data.as_bytes()).unwrap();
+            let im = &g.images[0].image;
+            assert_eq!((im.w, im.h), (3, 2));
+            assert_eq!(im.pixels, [0, 255, 0, 255].repeat(6));
+        }
     }
     #[test]
     fn oversized() {

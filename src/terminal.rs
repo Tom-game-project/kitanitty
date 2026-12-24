@@ -27,6 +27,12 @@ struct SavedCursor {
     wrap: bool,
     origin: bool,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Update {
+    Unchanged,
+    Pending,
+    FrameEnd,
+}
 pub struct Terminal {
     pub grid: Grid,
     alternate: Option<(Grid, SavedCursor, SavedCursor)>,
@@ -78,10 +84,59 @@ impl Terminal {
             alt.resize(cols, rows);
         }
     }
-    pub fn feed(&mut self, bytes: &[u8], replies: &mut Vec<u8>) {
-        for &byte in bytes {
-            self.byte(byte, replies);
+    #[cfg(test)]
+    pub fn feed(&mut self, mut bytes: &[u8], replies: &mut Vec<u8>) {
+        while !bytes.is_empty() {
+            let (used, _) = self.feed_frame(bytes, replies);
+            bytes = &bytes[used..];
         }
+    }
+
+    /// Stop at a synchronized frame boundary, even if the next frame is
+    /// already in the same PTY read. Payload fragments alone need no redraw.
+    pub fn feed_frame(&mut self, bytes: &[u8], replies: &mut Vec<u8>) -> (usize, Update) {
+        let mut update = Update::Unchanged;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            // Image payloads contain no escape bytes before ST. Keep one extra
+            // byte on overflow so that truncated strings are never decoded.
+            if matches!(self.state, State::Dcs | State::Apc) {
+                let limit = if matches!(self.state, State::Dcs) {
+                    crate::graphics::LIMIT
+                } else {
+                    65536
+                };
+                let end = memchr::memchr(0x1b, rest).unwrap_or(rest.len());
+                let take = end.min((limit + 1).saturating_sub(self.payload.len()));
+                self.payload.extend_from_slice(&rest[..take]);
+                rest = &rest[end..];
+                if rest.is_empty() {
+                    break;
+                }
+            }
+            let was_sync = self.synchronized;
+            let byte = rest[0];
+            match self.state {
+                State::Ground if byte != 0x1b => update = Update::Pending,
+                State::Esc if !matches!(byte, b'P' | b'_' | b'[' | b']') => {
+                    update = Update::Pending
+                }
+                State::Csi if (0x40..=0x7e).contains(&byte) => update = Update::Pending,
+                State::DcsEsc if byte == b'\\' => update = Update::Pending,
+                _ => {}
+            }
+            let apc_end = matches!(self.state, State::ApcEsc) && byte == b'\\';
+            self.byte(byte, replies);
+            if apc_end && !self.grid.kitty.receiving() {
+                update = Update::Pending;
+            }
+            rest = &rest[1..];
+            if was_sync && !self.synchronized {
+                update = Update::FrameEnd;
+                break;
+            }
+        }
+        (bytes.len() - rest.len(), update)
     }
     fn print(&mut self, ch: char) {
         if self.insert {
@@ -230,13 +285,7 @@ impl Terminal {
                     State::Osc
                 }
             }
-            State::Dcs => {
-                if b == 0x1b {
-                    self.state = State::DcsEsc;
-                } else if self.payload.len() <= crate::graphics::LIMIT {
-                    self.payload.push(b)
-                }
-            }
+            State::Dcs => self.state = State::DcsEsc,
             State::DcsEsc => {
                 if b == b'\\' && self.payload.len() <= crate::graphics::LIMIT {
                     crate::sixel::draw(&mut self.grid, &self.payload);
@@ -247,13 +296,7 @@ impl Terminal {
                     State::Dcs
                 }
             }
-            State::Apc => {
-                if b == 0x1b {
-                    self.state = State::ApcEsc;
-                } else if self.payload.len() <= 65536 {
-                    self.payload.push(b)
-                }
-            }
+            State::Apc => self.state = State::ApcEsc,
             State::ApcEsc => {
                 if b == b'\\' && self.payload.len() <= 65536 {
                     let mut kitty = std::mem::take(&mut self.grid.kitty);
@@ -713,4 +756,24 @@ mod tui_tests {
         assert_eq!(t.grid.cells[1][1].style.bg, Color::Indexed(5));
         assert_eq!(t.grid.scrollback.len(), 0);
     }
+}
+
+#[test]
+fn continuous_image_stream() {
+    let mut t = Terminal::new(8, 2, 0);
+    let mut replies = vec![];
+    let stream = b"\x1b[?2026hA\x1b[?2026l\x1b[?2026hB";
+    let (used, changed) = t.feed_frame(stream, &mut replies);
+    assert!(changed == Update::FrameEnd && !t.synchronized);
+    assert_eq!(t.grid.cursor_x, 1);
+    t.feed(&stream[used..], &mut replies);
+    assert!(t.synchronized);
+    assert_eq!(t.grid.cursor_x, 2);
+    t.feed(b"\x1b[?2026l", &mut replies);
+    let image = b"\x1b_Ga=T,f=24,s=2,v=1,i=1,m=1;/wAA\x1b\\\x1b_Gm=0;AP8A\x1b\\";
+    for (i, byte) in image.iter().enumerate() {
+        let (_, changed) = t.feed_frame(std::slice::from_ref(byte), &mut replies);
+        assert_eq!(changed == Update::Pending, i + 1 == image.len());
+    }
+    assert_eq!(t.grid.images.len(), 1);
 }
