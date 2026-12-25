@@ -1,7 +1,10 @@
-# Minimal tmux configuration for Kitty graphics passthrough and truecolor
-# Append to ~/.tmux.conf or test in a trusted session with:
-#   tmux set -g allow-passthrough on
+# tmux configuration for Sixel and Kitty graphics (passthrough + Unicode placeholders)
+# Append to ~/.tmux.conf and reload with:
+#   tmux source-file ~/.tmux.conf
+#
+# Use `allow-passthrough all` instead of `on` if inactive panes also need passthrough.
 
-set -g allow-passthrough on
 set -g default-terminal "tmux-256color"
-set -as terminal-features ",xterm-256color:RGB"
+set -g allow-passthrough on
+set -s extended-keys on
+set -as terminal-features ",xterm-256color:RGB:usstyle:sixel:sync:extkeys"

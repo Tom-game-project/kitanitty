@@ -103,6 +103,7 @@ struct Command {
     compressed: bool,
     keep: bool,
     unicode: bool,
+    unsupported: bool,
 }
 fn crop(image: &Image, c: &Command) -> Option<(usize, usize, [f32; 4])> {
     if c.x >= image.w || c.y >= image.h {
@@ -165,25 +166,51 @@ fn decode_png_fast_rgba(raw: &[u8], w: usize, h: usize, rgb: bool) -> Option<Vec
         return None;
     }
     let buf_size = reader.output_buffer_size()?.min(expected);
-    let mut out = take_buffer_dirty(buf_size);
-    let info = reader.next_frame(&mut out).ok()?;
-    out.truncate(info.buffer_size());
-    if out.len() != expected || info.color_type.samples() != channels {
-        return_buffer(out);
-        return None;
-    }
     if !rgb {
+        let mut out = take_buffer_dirty(buf_size);
+        let info = reader.next_frame(&mut out).ok()?;
+        out.truncate(info.buffer_size());
+        if out.len() != expected || info.color_type.samples() != channels {
+            return_buffer(out);
+            return None;
+        }
         return Some(out);
     }
-    // Expand RGB -> RGBA in parallel on the worker thread while data is hot in L2 cache,
-    // eliminating CPU conversion on the OpenGL render thread.
-    let mut rgba = take_buffer_dirty(w * h * 4);
-    let dst = rgba.as_chunks_mut::<4>().0;
-    let src = out.as_chunks::<3>().0;
-    for (d, &[r, g, b]) in dst.iter_mut().zip(src) {
-        *d = [r, g, b, 255];
+    // Single buffer: decode RGB into the first 3/4 of the RGBA buffer, then expand
+    // in-place from back to front (4*i >= 3*i) so we halve memory traffic & pool pressure.
+    let rgba_len = w * h * 4;
+    let mut rgba = take_buffer_dirty(rgba_len);
+    let info = reader.next_frame(&mut rgba[..buf_size]).ok()?;
+    if info.buffer_size() != expected || info.color_type.samples() != 3 {
+        return_buffer(rgba);
+        return None;
     }
-    return_buffer(out);
+    let px = w * h;
+    // Process 16 pixels at a time through a stack buffer so LLVM sees no aliasing
+    // and can vectorize the 3-byte -> 4-byte expansion.
+    let mut idx = px;
+    while idx >= 16 {
+        idx -= 16;
+        let s = idx * 3;
+        let d = idx * 4;
+        let mut tmp = [[0u8; 4]; 16];
+        let src = &rgba[s..s + 48];
+        for (k, out_px) in tmp.iter_mut().enumerate() {
+            let off = k * 3;
+            *out_px = [src[off], src[off + 1], src[off + 2], 255];
+        }
+        rgba[d..d + 64].as_chunks_mut::<4>().0.copy_from_slice(&tmp);
+    }
+    while idx > 0 {
+        idx -= 1;
+        let s = idx * 3;
+        let d = idx * 4;
+        let (r, g, b) = (rgba[s], rgba[s + 1], rgba[s + 2]);
+        rgba[d] = r;
+        rgba[d + 1] = g;
+        rgba[d + 2] = b;
+        rgba[d + 3] = 255;
+    }
     Some(rgba)
 }
 
@@ -201,13 +228,21 @@ fn decode_b64_to_buf(encoded: &[u8]) -> Option<Vec<u8>> {
 fn decode_sync(c: &Command, encoded: &[u8]) -> Option<Arc<Image>> {
     let mut raw = decode_b64_to_buf(encoded)?;
     if c.compressed {
-        let mut dst = Vec::new();
+        let hint = match c.format {
+            24 => c.w.saturating_mul(c.h).saturating_mul(3),
+            0 | 32 => c.w.saturating_mul(c.h).saturating_mul(4),
+            _ => raw.len().saturating_mul(3),
+        }
+        .min(LIMIT);
+        let mut dst = take_buffer_dirty(hint);
+        dst.clear();
         let ok = flate2::read::ZlibDecoder::new(&raw[..])
             .take(LIMIT as u64 + 1)
             .read_to_end(&mut dst)
             .is_ok();
         return_buffer(raw);
         if !ok || dst.len() > LIMIT {
+            return_buffer(dst);
             return None;
         }
         raw = dst;
@@ -276,19 +311,23 @@ impl Kitty {
         let header = std::str::from_utf8(pieces.next()?).ok()?;
         let body = pieces.next().unwrap_or_default();
         let mut buf = std::mem::take(&mut self.encoded);
+        let was_pending = self.pending.is_some();
         let mut c = self.pending.take().unwrap_or_default();
-        if header.contains("a=") {
+        if !was_pending || header.contains("a=") {
             c = Command::default();
             buf.clear();
         }
         c.more = false;
         for part in header.split(',').filter(|s| !s.is_empty()) {
-            let (k, v) = part.split_once('=')?;
+            let Some((k, v)) = part.split_once('=') else {
+                return_buffer(buf);
+                return None;
+            };
             let n = || v.parse::<u32>().ok();
             match k {
                 "a" => c.action = *v.as_bytes().first()?,
                 "d" => c.delete = *v.as_bytes().first()?,
-                "t" if v != "d" => return None,
+                "t" if v != "d" => c.unsupported = true,
                 "o" => c.compressed = v == "z",
                 "m" => c.more = v == "1",
                 "C" => c.keep = v == "1",
@@ -355,6 +394,9 @@ impl Kitty {
         owned: Option<&mut Vec<u8>>,
         inline: &[u8],
     ) -> Option<()> {
+        if c.unsupported {
+            return None;
+        }
         if c.action == b'd' {
             match c.delete {
                 0 | b'a' | b'A' => {
@@ -384,12 +426,12 @@ impl Kitty {
             b'p' => self.stored.get(&c.id)?.clone(),
             0 | b't' | b'T' | b'q' => {
                 let slice = owned.as_deref().map_or(inline, Vec::as_slice);
-                // Offload both base64 and PNG decoding for quiet PNG tiles across worker threads.
-                let im = if c.format == 100
-                    && c.quiet == 2
+                // Offload base64 + PNG/zlib + RGBA expansion for quiet frames across worker threads.
+                let im = if c.quiet == 2
                     && c.action != b'q'
-                    && !c.compressed
                     && slice.len() >= 1024
+                    && !c.compressed
+                    && c.format == 100
                     && let Some((w, h, rgb)) = png_fast_ihdr_b64(slice)
                 {
                     let b64_owned = if let Some(buf) = owned {
@@ -404,6 +446,49 @@ impl Kitty {
                         let res = decode_png_fast_rgba(&raw, w, h, rgb);
                         return_buffer(raw);
                         res
+                    })?
+                } else if c.quiet == 2
+                    && c.action != b'q'
+                    && c.compressed
+                    && matches!(c.format, 0 | 24 | 32)
+                    && slice.len() >= 1024
+                    && size(c.w, c.h).is_some()
+                {
+                    let (w, h, rgb) = (c.w, c.h, c.format == 24);
+                    let b64_owned = if let Some(buf) = owned {
+                        std::mem::take(buf)
+                    } else {
+                        slice.to_vec()
+                    };
+                    Image::new_async(w, h, false, rgb, move || {
+                        let raw = decode_b64_to_buf(&b64_owned);
+                        return_buffer(b64_owned);
+                        let raw = raw?;
+                        let expected = w * h * if rgb { 3 } else { 4 };
+                        let mut out = take_buffer_dirty(w * h * 4);
+                        out.clear();
+                        let ok = flate2::read::ZlibDecoder::new(&raw[..])
+                            .take(expected as u64 + 1)
+                            .read_to_end(&mut out)
+                            .is_ok();
+                        return_buffer(raw);
+                        if !ok || out.len() != expected {
+                            return_buffer(out);
+                            return None;
+                        }
+                        if rgb {
+                            out.resize(w * h * 4, 255);
+                            for i in (0..w * h).rev() {
+                                let s = i * 3;
+                                let d = i * 4;
+                                let (r, g, b) = (out[s], out[s + 1], out[s + 2]);
+                                out[d] = r;
+                                out[d + 1] = g;
+                                out[d + 2] = b;
+                                out[d + 3] = 255;
+                            }
+                        }
+                        Some(out)
                     })?
                 } else {
                     decode_sync(c, slice)?
@@ -977,5 +1062,70 @@ mod tests {
         for (dst, src) in px.as_chunks::<4>().0.iter().zip(rgb.as_chunks::<3>().0) {
             assert_eq!(*dst, [src[0], src[1], src[2], 255]);
         }
+    }
+
+    #[test]
+    fn unsupported_medium_replies_einval() {
+        let mut t = Terminal::new(8, 2, 0);
+        let mut r = vec![];
+        t.feed(b"\x1b_Ga=q,t=s,i=99,s=1,v=1;L3NobQ==\x1b\\", &mut r);
+        assert!(String::from_utf8_lossy(&r).contains("i=99;EINVAL"));
+        r.clear();
+        t.feed(b"\x1b_Ga=t,t=f,i=100,s=1,v=1;L3RtcC9h\x1b\\", &mut r);
+        assert!(String::from_utf8_lossy(&r).contains("i=100;EINVAL"));
+    }
+
+    #[test]
+    fn async_zlib_rgb_matches_pixels() {
+        use flate2::{Compression, write::ZlibEncoder};
+        let (w, h) = (64usize, 32usize);
+        let mut rgb = vec![0u8; w * h * 3];
+        let mut x: u32 = 0x1234_5678;
+        for b in &mut rgb {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (x >> 24) as u8;
+        }
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&rgb).unwrap();
+        let compressed = enc.finish().unwrap();
+        let b64 = STANDARD.encode(&compressed);
+        assert!(b64.len() >= 1024);
+        let mut t = Terminal::new(20, 10, 0);
+        let mut r = vec![];
+        let seq = format!("\x1b_Ga=T,t=d,f=24,o=z,s={w},v={h},i=55,p=1,C=1,q=2;{b64}\x1b\\");
+        t.feed(seq.as_bytes(), &mut r);
+        assert!(r.is_empty());
+        let im = &t.grid.images[0].image;
+        assert!(im.opaque && !im.rgb);
+        let px = im.pixels().unwrap();
+        for (dst, src) in px.as_chunks::<4>().0.iter().zip(rgb.as_chunks::<3>().0) {
+            assert_eq!(*dst, [src[0], src[1], src[2], 255]);
+        }
+    }
+
+    #[test]
+    fn tmux_style_overwritten_placeholders_and_sixel() {
+        let mut t = Terminal::new(16, 4, 0);
+        let mut r = vec![];
+        // Emulate tmux's cell redraw sequence using BS/CUP while building U+10EEEE + diacritics.
+        let b64 = STANDARD.encode([255, 0, 0, 0, 255, 0]);
+        let seq = format!(
+            "\x1b_Ga=t,f=24,i=42,s=2,v=1,q=2;{b64}\x1b\\\x1b_Ga=p,U=1,i=42,p=1,c=2,r=1,C=1,q=2\x1b\\\
+            \x1b[1;1H\x1b[38;2;0;0;42m{PLACEHOLDER}\x1b[H{PLACEHOLDER}{}\x1b[H{PLACEHOLDER}{}{}\
+            {PLACEHOLDER}\x08{PLACEHOLDER}{}\x08{PLACEHOLDER}{}{}\x1b[0m",
+            diacritic_char(0),
+            diacritic_char(0),
+            diacritic_char(0),
+            diacritic_char(0),
+            diacritic_char(0),
+            diacritic_char(1),
+        );
+        t.feed(seq.as_bytes(), &mut r);
+        let snap = t.grid.visible_snapshot();
+        assert_eq!(snap.images.len(), 1);
+        assert_eq!(
+            (snap.images[0].x, snap.images[0].y, snap.images[0].w),
+            (0, 0, 20)
+        );
     }
 }

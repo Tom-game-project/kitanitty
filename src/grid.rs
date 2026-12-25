@@ -1,5 +1,8 @@
 use arrayvec::ArrayString;
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use unicode_width::UnicodeWidthChar;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +83,7 @@ impl Default for Cell {
 
 #[derive(Debug)]
 pub struct Grid {
+    pub grid_id: u64,
     pub cols: usize,
     pub rows: usize,
     pub cells: VecDeque<Vec<Cell>>,
@@ -96,6 +100,7 @@ pub struct Grid {
     pub cursor_visible: bool,
     pub dirty: Vec<bool>,
     pub cell_version: u64,
+    pub has_text: bool,
     pub scrollback: VecDeque<Vec<Cell>>,
     pub scrollback_limit: usize,
     pub scroll_top: usize,
@@ -103,6 +108,10 @@ pub struct Grid {
     pub wrap_pending: bool,
 }
 impl Grid {
+    fn next_id() -> u64 {
+        static NEXT_GRID_ID: AtomicU64 = AtomicU64::new(1);
+        NEXT_GRID_ID.fetch_add(1, Ordering::Relaxed)
+    }
     pub fn visible_snapshot_into(&self, dst: &mut Self) {
         dst.images.clear();
         dst.images.extend_from_slice(&self.images);
@@ -112,14 +121,17 @@ impl Grid {
             dst.cols = self.cols;
             dst.rows = self.rows;
             dst.dirty = vec![true; self.rows];
+            dst.grid_id = self.grid_id;
             dst.cell_version = self.cell_version;
-        } else if dst.cell_version != self.cell_version {
+        } else if dst.grid_id != self.grid_id || dst.cell_version != self.cell_version {
             for y in 0..self.rows {
                 dst.cells[y].clone_from(&self.cells[y]);
             }
             dst.dirty.clone_from(&self.dirty);
+            dst.grid_id = self.grid_id;
             dst.cell_version = self.cell_version;
         }
+        dst.has_text = self.has_text;
         dst.cursor_x = self.cursor_x;
         dst.cursor_y = self.cursor_y;
         dst.erase_bg = self.erase_bg;
@@ -137,6 +149,7 @@ impl Grid {
         let mut images = self.images.clone();
         self.kitty.resolve_virtual(&self.cells, &mut images);
         Self {
+            grid_id: self.grid_id,
             cols: self.cols,
             rows: self.rows,
             cells: self.cells.clone(),
@@ -153,6 +166,7 @@ impl Grid {
             cursor_visible: self.cursor_visible,
             dirty: self.dirty.clone(),
             cell_version: self.cell_version,
+            has_text: self.has_text,
             scrollback: VecDeque::new(),
             scrollback_limit: 0,
             scroll_top: self.scroll_top,
@@ -164,6 +178,7 @@ impl Grid {
         let cols = cols.max(1);
         let rows = rows.max(1);
         Self {
+            grid_id: Self::next_id(),
             cols,
             rows,
             cells: VecDeque::from(vec![vec![Cell::default(); cols]; rows]),
@@ -180,6 +195,7 @@ impl Grid {
             cursor_visible: true,
             dirty: vec![true; rows],
             cell_version: 1,
+            has_text: false,
             scrollback: VecDeque::new(),
             scrollback_limit,
             scroll_top: 0,
@@ -217,6 +233,7 @@ impl Grid {
         for row in &mut self.cells {
             row.fill(Cell::default());
         }
+        self.has_text = false;
         self.mark_all();
         self.cursor_x = 0;
         self.cursor_y = 0;
@@ -261,6 +278,7 @@ impl Grid {
             }
         }
         self.dirty[self.scroll_top..=self.scroll_bottom].fill(true);
+        self.has_text |= self.erase_bg != Color::Default;
         self.cell_version = self.cell_version.wrapping_add(1);
     }
     pub fn scroll_down(&mut self, count: usize) {
@@ -280,6 +298,7 @@ impl Grid {
             self.cells.insert(self.scroll_top, removed);
         }
         self.dirty[self.scroll_top..=self.scroll_bottom].fill(true);
+        self.has_text |= self.erase_bg != Color::Default;
         self.cell_version = self.cell_version.wrapping_add(1);
     }
     pub fn linefeed(&mut self) {
@@ -321,6 +340,7 @@ impl Grid {
                 cell.style = style;
             }
             self.dirty[self.cursor_y] = true;
+            self.has_text = true;
             self.cell_version = self.cell_version.wrapping_add(1);
             bytes = &bytes[take..];
             if x + take >= cols {
@@ -355,6 +375,7 @@ impl Grid {
             }
             let _ = self.cells[self.cursor_y][x].text.try_push(ch);
             self.dirty[self.cursor_y] = true;
+            self.has_text = true;
             self.cell_version = self.cell_version.wrapping_add(1);
             return;
         }
@@ -392,6 +413,7 @@ impl Grid {
             };
         }
         self.dirty[self.cursor_y] = true;
+        self.has_text = true;
         self.cell_version = self.cell_version.wrapping_add(1);
         if self.cursor_x + width >= self.cols {
             self.cursor_x = self.cols - 1;
@@ -409,6 +431,7 @@ impl Grid {
         self.cells[self.cursor_y][start.min(self.cols)..end.min(self.cols)]
             .fill(Cell::blank(self.erase_bg));
         self.dirty[self.cursor_y] = true;
+        self.has_text |= self.erase_bg != Color::Default;
         self.cell_version = self.cell_version.wrapping_add(1);
     }
     pub fn insert_chars(&mut self, count: usize) {
@@ -417,6 +440,7 @@ impl Grid {
         self.cells[self.cursor_y][x..].rotate_right(n);
         self.cells[self.cursor_y][x..x + n].fill(Cell::blank(self.erase_bg));
         self.dirty[self.cursor_y] = true;
+        self.has_text |= self.erase_bg != Color::Default;
         self.cell_version = self.cell_version.wrapping_add(1);
     }
     pub fn delete_chars(&mut self, count: usize) {
@@ -425,6 +449,7 @@ impl Grid {
         self.cells[self.cursor_y][x..].rotate_left(n);
         self.cells[self.cursor_y][self.cols - n..].fill(Cell::blank(self.erase_bg));
         self.dirty[self.cursor_y] = true;
+        self.has_text |= self.erase_bg != Color::Default;
         self.cell_version = self.cell_version.wrapping_add(1);
     }
     pub fn insert_lines(&mut self, count: usize) {
@@ -442,6 +467,7 @@ impl Grid {
                 .insert(self.cursor_y, vec![Cell::blank(self.erase_bg); self.cols]);
         }
         self.dirty[self.cursor_y..=self.scroll_bottom].fill(true);
+        self.has_text |= self.erase_bg != Color::Default;
         self.cell_version = self.cell_version.wrapping_add(1);
     }
     pub fn delete_lines(&mut self, count: usize) {
@@ -461,6 +487,7 @@ impl Grid {
             );
         }
         self.dirty[self.cursor_y..=self.scroll_bottom].fill(true);
+        self.has_text |= self.erase_bg != Color::Default;
         self.cell_version = self.cell_version.wrapping_add(1);
     }
     pub fn erase_display(&mut self, mode: usize) {
@@ -471,6 +498,7 @@ impl Grid {
                 for row in &mut self.cells {
                     row.fill(Cell::blank(self.erase_bg));
                 }
+                self.has_text = self.erase_bg != Color::Default;
                 self.mark_all();
             }
             1 => {
@@ -609,5 +637,27 @@ mod tests {
         assert_eq!(g.cells[0][2].text.as_str(), "b");
         g.delete_chars(1);
         assert_eq!(g.cells[0][1].text.as_str(), "b");
+    }
+    #[test]
+    fn visible_snapshot_into_tracks_grid_id_across_alternate_screen() {
+        let mut t = crate::terminal::Terminal::new(6, 2, 0);
+        let mut snap = Grid::new(6, 2, 0);
+        assert!(!t.grid.has_text);
+        t.feed(b"hello", &mut vec![]);
+        assert!(t.grid.has_text);
+        t.grid.visible_snapshot_into(&mut snap);
+        assert_eq!(snap.cells[0][0].text.as_str(), "h");
+        // Enter alternate screen and match the exact same cell_version as primary.
+        t.feed(b"\x1b[?1049h", &mut vec![]);
+        assert!(!t.grid.has_text);
+        t.grid.visible_snapshot_into(&mut snap);
+        assert!(snap.cells[0][0].text.is_empty());
+        t.feed(b"world", &mut vec![]);
+        t.grid.visible_snapshot_into(&mut snap);
+        assert_eq!(snap.cells[0][0].text.as_str(), "w");
+        // Leave alternate screen -> primary text reappears.
+        t.feed(b"\x1b[?1049l", &mut vec![]);
+        t.grid.visible_snapshot_into(&mut snap);
+        assert_eq!(snap.cells[0][0].text.as_str(), "h");
     }
 }

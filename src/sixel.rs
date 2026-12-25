@@ -96,37 +96,43 @@ fn decode_band_slice(
     let mut work = 0usize;
     let mut i = 0usize;
     let full_band = band_rows >= 6;
-    let (r0, r1, r2, r3, r4, r5) = (0, w, w * 2, w * 3, w * 4, w * 5);
 
-    while i < s.len() {
-        let b = s[i];
-        i += 1;
-        if b.wrapping_sub(63) <= 63 {
-            let start_x = x;
-            let mut mask = b - 63;
-            if full_band {
+    if full_band {
+        let (row0, rest) = pixels.split_at_mut(w);
+        let (row1, rest) = rest.split_at_mut(w);
+        let (row2, rest) = rest.split_at_mut(w);
+        let (row3, rest) = rest.split_at_mut(w);
+        let (row4, rest) = rest.split_at_mut(w);
+        let row5 = &mut rest[..w];
+
+        while i < s.len() {
+            let b = s[i];
+            i += 1;
+            if b.wrapping_sub(63) <= 63 {
+                let start_x = x;
+                let mut mask = b - 63;
                 loop {
                     if x >= w {
                         return None;
                     }
                     if mask != 0 {
                         if mask & 1 != 0 {
-                            pixels[r0 + x] = col;
+                            row0[x] = col;
                         }
                         if mask & 2 != 0 {
-                            pixels[r1 + x] = col;
+                            row1[x] = col;
                         }
                         if mask & 4 != 0 {
-                            pixels[r2 + x] = col;
+                            row2[x] = col;
                         }
                         if mask & 8 != 0 {
-                            pixels[r3 + x] = col;
+                            row3[x] = col;
                         }
                         if mask & 16 != 0 {
-                            pixels[r4 + x] = col;
+                            row4[x] = col;
                         }
                         if mask & 32 != 0 {
-                            pixels[r5 + x] = col;
+                            row5[x] = col;
                         }
                     }
                     x += 1;
@@ -140,29 +146,98 @@ fn decode_band_slice(
                     i += 1;
                     mask = next - 63;
                 }
-            } else {
-                let row_mask = (1u8 << band_rows.min(6)) - 1;
-                loop {
-                    if x >= w {
+                work += x - start_x;
+                if x > max_w {
+                    max_w = x;
+                }
+                continue;
+            }
+            match b {
+                b'!' => {
+                    let count = parse_num(s, &mut i)?.max(1);
+                    let ch = *s.get(i)?;
+                    i += 1;
+                    if ch.wrapping_sub(63) > 63 {
+                        continue;
+                    }
+                    work += count;
+                    let end = x + count;
+                    if end > w {
                         return None;
                     }
-                    let mut m = mask & row_mask;
-                    while m != 0 {
-                        let bit = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        pixels[bit * w + x] = col;
+                    let mask = ch - 63;
+                    if mask != 0 {
+                        if mask == 63 {
+                            row0[x..end].fill(col);
+                            row1[x..end].fill(col);
+                            row2[x..end].fill(col);
+                            row3[x..end].fill(col);
+                            row4[x..end].fill(col);
+                            row5[x..end].fill(col);
+                        } else {
+                            if mask & 1 != 0 {
+                                row0[x..end].fill(col);
+                            }
+                            if mask & 2 != 0 {
+                                row1[x..end].fill(col);
+                            }
+                            if mask & 4 != 0 {
+                                row2[x..end].fill(col);
+                            }
+                            if mask & 8 != 0 {
+                                row3[x..end].fill(col);
+                            }
+                            if mask & 16 != 0 {
+                                row4[x..end].fill(col);
+                            }
+                            if mask & 32 != 0 {
+                                row5[x..end].fill(col);
+                            }
+                        }
                     }
-                    x += 1;
-                    if i >= s.len() {
-                        break;
+                    x = end;
+                    if x > max_w {
+                        max_w = x;
                     }
-                    let next = s[i];
-                    if next.wrapping_sub(63) > 63 {
-                        break;
-                    }
-                    i += 1;
-                    mask = next - 63;
                 }
+                b'#' => {
+                    let idx = parse_num(s, &mut i)? & 255;
+                    col = palette[idx];
+                }
+                b'$' => x = 0,
+                _ => {}
+            }
+        }
+        return Some((max_w, work));
+    }
+
+    let row_mask = (1u8 << band_rows.min(6)) - 1;
+    while i < s.len() {
+        let b = s[i];
+        i += 1;
+        if b.wrapping_sub(63) <= 63 {
+            let start_x = x;
+            let mut mask = b - 63;
+            loop {
+                if x >= w {
+                    return None;
+                }
+                let mut m = mask & row_mask;
+                while m != 0 {
+                    let bit = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    pixels[bit * w + x] = col;
+                }
+                x += 1;
+                if i >= s.len() {
+                    break;
+                }
+                let next = s[i];
+                if next.wrapping_sub(63) > 63 {
+                    break;
+                }
+                i += 1;
+                mask = next - 63;
             }
             work += x - start_x;
             if x > max_w {
@@ -182,45 +257,12 @@ fn decode_band_slice(
                 if x + count > w {
                     return None;
                 }
-                let mask = ch - 63;
-                if mask != 0 {
-                    if full_band {
-                        if mask == 63 {
-                            pixels[r0 + x..r0 + x + count].fill(col);
-                            pixels[r1 + x..r1 + x + count].fill(col);
-                            pixels[r2 + x..r2 + x + count].fill(col);
-                            pixels[r3 + x..r3 + x + count].fill(col);
-                            pixels[r4 + x..r4 + x + count].fill(col);
-                            pixels[r5 + x..r5 + x + count].fill(col);
-                        } else {
-                            if mask & 1 != 0 {
-                                pixels[r0 + x..r0 + x + count].fill(col);
-                            }
-                            if mask & 2 != 0 {
-                                pixels[r1 + x..r1 + x + count].fill(col);
-                            }
-                            if mask & 4 != 0 {
-                                pixels[r2 + x..r2 + x + count].fill(col);
-                            }
-                            if mask & 8 != 0 {
-                                pixels[r3 + x..r3 + x + count].fill(col);
-                            }
-                            if mask & 16 != 0 {
-                                pixels[r4 + x..r4 + x + count].fill(col);
-                            }
-                            if mask & 32 != 0 {
-                                pixels[r5 + x..r5 + x + count].fill(col);
-                            }
-                        }
-                    } else {
-                        let mut m = mask & ((1u8 << band_rows.min(6)) - 1);
-                        while m != 0 {
-                            let bit = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            let base = bit * w + x;
-                            pixels[base..base + count].fill(col);
-                        }
-                    }
+                let mut m = (ch - 63) & row_mask;
+                while m != 0 {
+                    let bit = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let base = bit * w + x;
+                    pixels[base..base + count].fill(col);
                 }
                 x += count;
                 if x > max_w {
@@ -245,7 +287,8 @@ fn decode_parallel(
     palette: &[[u8; 4]; 256],
     init_col: [u8; 4],
     raster_info: (usize, usize),
-) -> Option<()> {
+    transparent: bool,
+) -> Option<bool> {
     let (w, h) = dims;
     let (init_max_w, declared_h) = raster_info;
     // Split body into per-band slices separated by '-'.
@@ -280,6 +323,11 @@ fn decode_parallel(
         return None;
     }
 
+    let bg_px = if transparent {
+        [0, 0, 0, 0]
+    } else {
+        [0, 0, 0, 255]
+    };
     let workers = worker_count().min(bands.len());
     let chunk_bands = bands.len().div_ceil(workers);
     let body_ptr = body.as_ptr() as usize;
@@ -289,13 +337,15 @@ fn decode_parallel(
 
     use std::sync::{Arc, Condvar, Mutex};
     let state = Arc::new((
-        Mutex::new((num_chunks, init_max_w, 0usize, true)),
+        Mutex::new((num_chunks, init_max_w, 0usize, true, true)),
         Condvar::new(),
     ));
 
     let mut band_idx = 0usize;
     let mut rem_pixels = pixels;
     let mut local_task = None;
+    let mut jobs: Vec<Box<dyn FnOnce() + Send + 'static>> =
+        Vec::with_capacity(num_chunks.saturating_sub(1));
 
     for chunk_i in 0..num_chunks {
         let count = chunk_bands.min(bands.len() - band_idx);
@@ -319,6 +369,8 @@ fn decode_parallel(
                     b_count,
                 );
                 let dst_slice = std::slice::from_raw_parts_mut(dst_ptr as *mut [u8; 4], dst_len);
+                // Parallel background initialization directly inside each worker's L2 cache.
+                dst_slice.fill(bg_px);
                 let mut local_w = 0usize;
                 let mut local_work = 0usize;
                 let mut ok = true;
@@ -338,7 +390,19 @@ fn decode_parallel(
                         break;
                     }
                 }
-                (local_w, local_work, ok)
+                let opaque = if !transparent {
+                    true
+                } else if ok {
+                    // Check whether every pixel in this chunk became opaque (alpha == 255).
+                    let mut alpha_and = 255u8;
+                    for px in dst_slice.iter() {
+                        alpha_and &= px[3];
+                    }
+                    alpha_and == 255
+                } else {
+                    false
+                };
+                (local_w, local_work, ok, opaque)
             }
         };
 
@@ -346,44 +410,53 @@ fn decode_parallel(
             local_task = Some(run);
         } else {
             let st = Arc::clone(&state);
-            spawn_decode(move || {
-                let (lw, lwork, ok) = run();
+            jobs.push(Box::new(move || {
+                let (lw, lwork, ok, op) = run();
                 let mut g = st.0.lock().unwrap();
                 g.0 -= 1;
                 g.1 = g.1.max(lw);
                 g.2 += lwork;
                 g.3 &= ok;
+                g.4 &= op;
                 if g.0 == 0 {
                     st.1.notify_one();
                 }
-            });
+            }));
         }
+    }
+    if !jobs.is_empty() {
+        spawn_batch(jobs);
+    }
+
+    // Any remaining rows below the last band (if declared_h > bands.len() * 6).
+    let mut rem_opaque = !transparent;
+    if !rem_pixels.is_empty() {
+        rem_pixels.fill(bg_px);
+    } else {
+        rem_opaque = true;
     }
 
     if let Some(run) = local_task {
-        let (lw, lwork, ok) = run();
+        let (lw, lwork, ok, op) = run();
         let mut g = state.0.lock().unwrap();
         g.0 -= 1;
         g.1 = g.1.max(lw);
         g.2 += lwork;
         g.3 &= ok;
+        g.4 &= op;
         while g.0 > 0 {
             g = state.1.wait(g).unwrap();
         }
         if !g.3 || g.2 > LIMIT || g.1 != w {
             return None;
         }
+        return Some(g.4 && rem_opaque);
     }
-    Some(())
+    Some(!transparent)
 }
 
-fn decode_into(s: &[u8], w: usize, h: usize, transparent: bool) -> Option<Vec<u8>> {
+fn decode_into(s: &[u8], w: usize, h: usize, transparent: bool) -> Option<(Vec<u8>, bool)> {
     let len = size(w, h)?;
-    let mut rgba = take_buffer_zeroed(len);
-    let pixels = rgba.as_chunks_mut::<4>().0;
-    if !transparent {
-        pixels.fill([0, 0, 0, 255]);
-    }
     let mut palette = [[255u8; 4]; 256];
     palette[0] = [0, 0, 0, 255];
     let mut col = palette[0];
@@ -441,14 +514,30 @@ fn decode_into(s: &[u8], w: usize, h: usize, transparent: bool) -> Option<Vec<u8
         }
     }
 
-    // Parallelize band decoding for large streams without mid-stream palette redefinitions.
+    // Parallelize both buffer init and band decoding for large streams without mid-stream palette changes.
     let body = &s[i..];
     if body.len() >= 65536 && h >= 48 && memchr::memchr(b';', body).is_none() {
-        if decode_parallel(body, pixels, (w, h), &palette, col, (max_w, declared_h)).is_some() {
-            return Some(rgba);
+        let mut rgba = take_buffer_dirty(len);
+        let pixels = rgba.as_chunks_mut::<4>().0;
+        if let Some(opaque) = decode_parallel(
+            body,
+            pixels,
+            (w, h),
+            &palette,
+            col,
+            (max_w, declared_h),
+            transparent,
+        ) {
+            return Some((rgba, opaque));
         }
         return_buffer(rgba);
         return None;
+    }
+
+    let mut rgba = take_buffer_zeroed(len);
+    let pixels = rgba.as_chunks_mut::<4>().0;
+    if !transparent {
+        pixels.fill([0, 0, 0, 255]);
     }
 
     let mut x = 0usize;
@@ -653,7 +742,7 @@ fn decode_into(s: &[u8], w: usize, h: usize, transparent: bool) -> Option<Vec<u8
         return_buffer(rgba);
         return None;
     }
-    Some(rgba)
+    Some((rgba, !transparent))
 }
 
 fn raster(s: &[u8]) -> Option<(usize, usize)> {
@@ -688,19 +777,19 @@ pub fn draw(grid: &mut Grid, data: &[u8]) -> Option<()> {
     // measurement for omitted dimensions or a raster wider than advertised.
     let declared = raster(s);
     let (w, h) = declared.or_else(|| measure(s))?;
-    let (w, h, rgba) = decode_into(s, w, h, transparent)
-        .map(|rgba| (w, h, rgba))
+    let (w, h, rgba, opaque) = decode_into(s, w, h, transparent)
+        .map(|(rgba, opaque)| (w, h, rgba, opaque))
         .or_else(|| {
             declared?;
             let measured = measure(s)?;
             if measured == (w, h) {
                 return None;
             }
-            let rgba = decode_into(s, measured.0, measured.1, transparent)?;
-            Some((measured.0, measured.1, rgba))
+            let (rgba, opaque) = decode_into(s, measured.0, measured.1, transparent)?;
+            Some((measured.0, measured.1, rgba, opaque))
         })?;
     grid.place(Placement {
-        image: Image::new_rgba(w, h, rgba, !transparent)?,
+        image: Image::new_rgba(w, h, rgba, opaque)?,
         x: grid.cursor_x as i32,
         y: grid.cursor_y as i32,
         w,
@@ -774,5 +863,32 @@ mod tests {
             g_par.images[0].image.pixels().unwrap(),
             g_seq.images[0].image.pixels().unwrap()
         );
+    }
+    #[test]
+    fn parallel_detects_opaque_and_transparent() {
+        // Every pixel painted ('~' = all 6 bits set) -> auto-detected as opaque even with P2=1.
+        let mut big = String::from("0;1q\"1;1;600;120#0;2;100;0;0");
+        for _ in 0..20 {
+            for pass in 0..6 {
+                big.push_str("#0");
+                for _ in 0..600 {
+                    big.push('~');
+                }
+                if pass < 5 {
+                    big.push('$');
+                }
+            }
+            big.push('-');
+        }
+        assert!(big.len() > 65536);
+        let mut g1 = Grid::new(80, 20, 0);
+        draw(&mut g1, big.as_bytes()).unwrap();
+        assert!(g1.images[0].image.opaque);
+
+        // Leave transparent holes ('?') -> stays non-opaque.
+        let holes = big.replace('~', "?");
+        let mut g2 = Grid::new(80, 20, 0);
+        draw(&mut g2, holes.as_bytes()).unwrap();
+        assert!(!g2.images[0].image.opaque);
     }
 }

@@ -455,8 +455,10 @@ impl Terminal {
             &self.params[..]
         };
         if raw.first() == Some(&b'>') {
-            if code == b'c' {
-                replies.extend_from_slice(b"\x1b[>0;1;0c")
+            match code {
+                b'c' => replies.extend_from_slice(b"\x1b[>0;1;0c"),
+                b'q' => replies.extend_from_slice(b"\x1bP>|kitanitty 0.1.0\x1b\\"),
+                _ => {}
             }
             return;
         }
@@ -621,6 +623,7 @@ impl Terminal {
                 self.grid.cells[self.grid.cursor_y][x..x + count]
                     .fill(crate::grid::Cell::blank(self.style.bg));
                 self.grid.dirty[self.grid.cursor_y] = true;
+                self.grid.has_text |= self.style.bg != Color::Default;
                 self.grid.cell_version = self.grid.cell_version.wrapping_add(1);
             }
             b'L' => self.grid.insert_lines(n(0, 1)),
@@ -931,13 +934,13 @@ mod tui_tests {
         let mut t = Terminal::new(8, 4, 0);
         let mut r = vec![];
         t.feed(
-            b"\x1b[2;3H\x1b[38:2::17:18:19;4:3m\x1b[?u\x1b[>4;2m\x1b[?2026$p\x1b]11;?\x1b",
+            b"\x1b[2;3H\x1b[38:2::17:18:19;4:3m\x1b[?u\x1b[>q\x1b[>4;2m\x1b[?2026$p\x1b]11;?\x1b",
             &mut r,
         );
         t.feed(b"\\\x1b[5n\x1b[6 qX", &mut r);
         assert_eq!(
             r,
-            b"\x1b[?0u\x1b[?2026;2$y\x1b]11;rgb:1010/1212/1717\x1b\\\x1b[0n"
+            b"\x1b[?0u\x1bP>|kitanitty 0.1.0\x1b\\\x1b[?2026;2$y\x1b]11;rgb:1010/1212/1717\x1b\\\x1b[0n"
         );
         assert_eq!(t.grid.cursor_shape, 6);
         let c = &t.grid.cells[1][2];

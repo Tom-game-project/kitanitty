@@ -28,6 +28,17 @@ impl Pty {
             let color_value = c"truecolor";
             // SAFETY: this branch is the freshly forked child; exec replaces it or _exit ends it.
             unsafe {
+                // Do not leak a parent multiplexer's environment into a new terminal window.
+                for var in [
+                    c"TMUX",
+                    c"TMUX_PANE",
+                    c"ZELLIJ",
+                    c"ZELLIJ_SESSION_NAME",
+                    c"ZELLIJ_PANE_ID",
+                    c"KITTY_WINDOW_ID",
+                ] {
+                    libc::unsetenv(var.as_ptr());
+                }
                 libc::setenv(term.as_ptr(), term_value.as_ptr(), 1);
                 libc::setenv(color.as_ptr(), color_value.as_ptr(), 1);
                 libc::execl(
@@ -97,5 +108,45 @@ impl Drop for Pty {
         unsafe {
             libc::close(self.master);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn spawn_clears_parent_multiplexer_env() {
+        let pty = Pty::spawn(80, 24).unwrap();
+        pty.write_all(b"printf 'Z=[%s] T=[%s]\\n' \"$ZELLIJ\" \"$TMUX\"; exit\n")
+            .unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(3) {
+            let mut pfd = libc::pollfd {
+                fd: pty.master,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll and read use the live owned PTY master.
+            let n = unsafe {
+                if libc::poll(&mut pfd, 1, 100) <= 0 {
+                    continue;
+                }
+                libc::read(pty.master, buf.as_mut_ptr().cast(), buf.len())
+            };
+            if n <= 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+            if String::from_utf8_lossy(&out).contains("Z=[] T=[]") {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains("Z=[] T=[]"),
+            "expected cleared ZELLIJ/TMUX in child PTY, got: {text:?}"
+        );
     }
 }

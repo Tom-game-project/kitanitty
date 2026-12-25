@@ -237,17 +237,28 @@ struct ImageBatch {
     live: HashSet<u64>,
     retired: Vec<Texture>,
     upload: Vec<[u8; 4]>,
+    layer_mask: u8,
+    full_opaque: bool,
+    full_front_opaque: bool,
 }
 impl ImageBatch {
     fn prepare(&mut self, grid: &Grid, width: i32, height: i32) {
         self.covered.clear();
         self.live.clear();
         self.visible.clear();
+        self.layer_mask = 0;
+        self.full_opaque = false;
+        self.full_front_opaque = false;
+        if grid.images.is_empty() {
+            return;
+        }
         self.visible.extend(0..grid.images.len());
         self.visible.sort_unstable_by_key(|&i| {
             let p = &grid.images[i];
             std::cmp::Reverse((p.z, p.id, i))
         });
+        let mut bands_all: arrayvec::ArrayVec<(i32, i32), 32> = arrayvec::ArrayVec::new();
+        let mut bands_front: arrayvec::ArrayVec<(i32, i32), 32> = arrayvec::ArrayVec::new();
         self.visible.retain(|&index| {
             let p = &grid.images[index];
             let x = p.x * crate::graphics::CW as i32;
@@ -261,14 +272,48 @@ impl ImageBatch {
             {
                 return false;
             }
+            let plane = if p.z < -(1 << 30) {
+                0
+            } else if p.z < 0 {
+                1
+            } else {
+                2
+            };
+            self.layer_mask |= 1 << plane;
             // A newer opaque tile hides an older tile with the same bounds.
             // Keep both placements so deletion can reveal the older one.
             if p.image.opaque {
                 self.covered.insert(rect);
+                if x <= 0 && x + p.w as i32 >= width {
+                    let span = (y.max(0), (y + p.h as i32).min(height));
+                    let _ = bands_all.try_push(span);
+                    if plane == 2 {
+                        let _ = bands_front.try_push(span);
+                    }
+                }
             }
             self.live.insert(p.image.key);
             true
         });
+        let covers = |bands: &mut arrayvec::ArrayVec<(i32, i32), 32>| {
+            if bands.is_empty() {
+                return false;
+            }
+            bands.sort_unstable();
+            let mut covered_y = 0;
+            for &(a, b) in bands.iter() {
+                if a > covered_y {
+                    return false;
+                }
+                covered_y = covered_y.max(b);
+                if covered_y >= height {
+                    return true;
+                }
+            }
+            false
+        };
+        self.full_opaque = covers(&mut bands_all);
+        self.full_front_opaque = covers(&mut bands_front);
     }
 }
 pub struct Renderer {
@@ -651,126 +696,164 @@ impl Renderer {
             batch.retired.push(tex);
         }
     }
+    fn upload_image(
+        images: &mut HashMap<u64, Texture>,
+        retired: &mut Vec<Texture>,
+        upload: &mut Vec<[u8; 4]>,
+        im: &crate::graphics::Image,
+    ) -> Option<u32> {
+        if let Some(tex) = images.get(&im.key) {
+            return Some(tex.name);
+        }
+        let raw_pixels = im.pixels()?;
+        let size = (im.w, im.h);
+        // SAFETY: caller owns the current GL context and raw_pixels matches im dimensions.
+        unsafe {
+            let (format, pixels, unpack_align) = if im.rgb && im.w * im.h > 1024 * 1024 {
+                (0x1907, raw_pixels.as_ptr().cast(), 1)
+            } else if im.rgb {
+                let px_count = im.w * im.h;
+                upload.resize(px_count, [0, 0, 0, 255]);
+                for (dst, &[r, g, b]) in upload.iter_mut().zip(raw_pixels.as_chunks::<3>().0) {
+                    *dst = [r, g, b, 255];
+                }
+                (0x1908, upload.as_ptr().cast(), 4)
+            } else {
+                (0x1908, raw_pixels.as_ptr().cast(), 4)
+            };
+            if unpack_align != 4 {
+                glPixelStorei(0x0cf5, unpack_align);
+            }
+            let tex = if let Some(i) = retired.iter().rposition(|t| t.size == size) {
+                let tex = retired.swap_remove(i);
+                glBindTexture(0x0de1, tex.name);
+                glTexSubImage2D(
+                    0x0de1,
+                    0,
+                    0,
+                    0,
+                    im.w as i32,
+                    im.h as i32,
+                    format,
+                    0x1401,
+                    pixels,
+                );
+                tex
+            } else {
+                let mut name = 0;
+                glGenTextures(1, &mut name);
+                glBindTexture(0x0de1, name);
+                for param in [0x2800, 0x2801] {
+                    glTexParameteri(0x0de1, param, 0x2600)
+                }
+                glTexImage2D(
+                    0x0de1,
+                    0,
+                    0x8058,
+                    im.w as i32,
+                    im.h as i32,
+                    0,
+                    format,
+                    0x1401,
+                    pixels,
+                );
+                Texture { name, size }
+            };
+            if unpack_align != 4 {
+                glPixelStorei(0x0cf5, 4);
+            }
+            let name = tex.name;
+            images.insert(im.key, tex);
+            Some(name)
+        }
+    }
     fn draw_images(&mut self, grid: &Grid, layer: u8) {
         let batch = &mut self.batch;
-        if batch.visible.is_empty() && batch.retired.is_empty() {
+        let has_layer = (batch.layer_mask & (1 << layer)) != 0;
+        if !has_layer && !(layer == 2 && !batch.retired.is_empty()) {
             return;
         }
         // SAFETY: this thread owns the current context. Image::new validates pixel lengths.
         unsafe {
-            glEnable(0x0de1);
-            glColor4ub(255, 255, 255, 255);
-            let mut blending = true;
-            for &index in batch.visible.iter().rev() {
-                let p = &grid.images[index];
-                let plane = if p.z < -(1 << 30) {
-                    0
-                } else if p.z < 0 {
-                    1
-                } else {
-                    2
-                };
-                if plane != layer {
-                    continue;
-                }
-                let im = &p.image;
-                let needs_blend = !im.opaque;
-                if blending != needs_blend {
-                    if im.opaque {
-                        glDisable(0x0be2)
+            if has_layer {
+                glEnable(0x0de1);
+                glColor4ub(255, 255, 255, 255);
+                // Overlap GPU uploads with remaining async worker decodes:
+                // upload already-decoded tiles first before blocking on any in-flight tile.
+                for &index in batch.visible.iter().rev() {
+                    let p = &grid.images[index];
+                    let plane = if p.z < -(1 << 30) {
+                        0
+                    } else if p.z < 0 {
+                        1
                     } else {
-                        glEnable(0x0be2)
+                        2
+                    };
+                    if plane == layer
+                        && p.image.is_ready()
+                        && !self.images.contains_key(&p.image.key)
+                    {
+                        let _ = Self::upload_image(
+                            &mut self.images,
+                            &mut batch.retired,
+                            &mut batch.upload,
+                            &p.image,
+                        );
                     }
-                    blending = needs_blend;
                 }
-                let tex = if let Some(tex) = self.images.get(&im.key) {
-                    tex
-                } else {
-                    let Some(raw_pixels) = im.pixels() else {
+                let mut blending = true;
+                for &index in batch.visible.iter().rev() {
+                    let p = &grid.images[index];
+                    let plane = if p.z < -(1 << 30) {
+                        0
+                    } else if p.z < 0 {
+                        1
+                    } else {
+                        2
+                    };
+                    if plane != layer {
+                        continue;
+                    }
+                    let im = &p.image;
+                    let needs_blend = !im.opaque;
+                    if blending != needs_blend {
+                        if im.opaque {
+                            glDisable(0x0be2)
+                        } else {
+                            glEnable(0x0be2)
+                        }
+                        blending = needs_blend;
+                    }
+                    let Some(tex_name) = Self::upload_image(
+                        &mut self.images,
+                        &mut batch.retired,
+                        &mut batch.upload,
+                        im,
+                    ) else {
                         continue;
                     };
-                    let size = (im.w, im.h);
-                    // Keep RGB compact in snapshots. Convert one tile at a time for
-                    // the driver's native four-byte upload path.
-                    let (format, pixels, unpack_align) = if im.rgb && im.w * im.h > 1024 * 1024 {
-                        // Large images go directly to GL to bound staging memory.
-                        (0x1907, raw_pixels.as_ptr().cast(), 1)
-                    } else if im.rgb {
-                        let px_count = im.w * im.h;
-                        batch.upload.resize(px_count, [0, 0, 0, 255]);
-                        for (dst, &[r, g, b]) in
-                            batch.upload.iter_mut().zip(raw_pixels.as_chunks::<3>().0)
-                        {
-                            *dst = [r, g, b, 255];
-                        }
-                        (0x1908, batch.upload.as_ptr().cast(), 4)
-                    } else {
-                        (0x1908, raw_pixels.as_ptr().cast(), 4)
-                    };
-                    if unpack_align != 4 {
-                        glPixelStorei(0x0cf5, unpack_align);
-                    }
-                    let tex = if let Some(i) = batch.retired.iter().rposition(|t| t.size == size) {
-                        let tex = batch.retired.swap_remove(i);
-                        glBindTexture(0x0de1, tex.name);
-                        glTexSubImage2D(
-                            0x0de1,
-                            0,
-                            0,
-                            0,
-                            im.w as i32,
-                            im.h as i32,
-                            format,
-                            0x1401,
-                            pixels,
-                        );
-                        tex
-                    } else {
-                        let mut name = 0;
-                        glGenTextures(1, &mut name);
-                        glBindTexture(0x0de1, name);
-                        for param in [0x2800, 0x2801] {
-                            glTexParameteri(0x0de1, param, 0x2600)
-                        }
-                        glTexImage2D(
-                            0x0de1,
-                            0,
-                            0x1908,
-                            im.w as i32,
-                            im.h as i32,
-                            0,
-                            format,
-                            0x1401,
-                            pixels,
-                        );
-                        Texture { name, size }
-                    };
-                    if unpack_align != 4 {
-                        glPixelStorei(0x0cf5, 4);
-                    }
-                    self.images.entry(im.key).or_insert(tex)
-                };
-                glBindTexture(0x0de1, tex.name);
-                let [u0, v0, u1, v1] = p.src;
-                let x0 = (p.x * self.cell_w) as f32;
-                let y0 = (p.y * self.cell_h) as f32;
-                let x1 = x0 + p.w as f32;
-                let y1 = y0 + p.h as f32;
-                glBegin(7);
-                glTexCoord2f(u0, v0);
-                glVertex2f(x0, y0);
-                glTexCoord2f(u1, v0);
-                glVertex2f(x1, y0);
-                glTexCoord2f(u1, v1);
-                glVertex2f(x1, y1);
-                glTexCoord2f(u0, v1);
-                glVertex2f(x0, y1);
-                glEnd();
+                    glBindTexture(0x0de1, tex_name);
+                    let [u0, v0, u1, v1] = p.src;
+                    let x0 = (p.x * self.cell_w) as f32;
+                    let y0 = (p.y * self.cell_h) as f32;
+                    let x1 = x0 + p.w as f32;
+                    let y1 = y0 + p.h as f32;
+                    glBegin(7);
+                    glTexCoord2f(u0, v0);
+                    glVertex2f(x0, y0);
+                    glTexCoord2f(u1, v0);
+                    glVertex2f(x1, y0);
+                    glTexCoord2f(u1, v1);
+                    glVertex2f(x1, y1);
+                    glTexCoord2f(u0, v1);
+                    glVertex2f(x0, y1);
+                    glEnd();
+                }
+                if !blending {
+                    glEnable(0x0be2)
+                }
+                glDisable(0x0de1);
             }
-            if !blending {
-                glEnable(0x0be2)
-            }
-            glDisable(0x0de1);
             if layer != 2 {
                 return;
             }
@@ -780,7 +863,6 @@ impl Renderer {
             for tex in batch.retired.drain(..) {
                 glDeleteTextures(1, &tex.name)
             }
-            glDisable(0x0de1);
         }
     }
     pub fn draw(&mut self, grid: &Grid) {
@@ -840,11 +922,12 @@ impl Renderer {
 
                 if has_deco {
                     if cell.style.underline {
-                        let (ur, ug, ub) = if cell.style.ul == crate::grid::Color::Default {
-                            (fg_r, fg_g, fg_b)
-                        } else {
-                            crate::grid::rgb(cell.style.ul, true)
-                        };
+                        let (ur, ug, ub) =
+                            if cell.style.hidden || cell.style.ul == crate::grid::Color::Default {
+                                (fg_r, fg_g, fg_b)
+                            } else {
+                                crate::grid::rgb(cell.style.ul, true)
+                            };
                         push_color_quad(
                             &mut self.deco_verts,
                             px,
@@ -1022,21 +1105,21 @@ impl Renderer {
             glOrtho(0.0, self.width as f64, self.height as f64, 0.0, -1.0, 1.0);
             glMatrixMode(0x1700);
             glLoadIdentity();
-            glClearColor(16. / 255., 18. / 255., 23. / 255., 1.);
-            glClear(0x4000);
             self.prepare_images(grid);
+            let skip_clear =
+                self.batch.full_front_opaque || (self.batch.full_opaque && !grid.has_text);
+            if !skip_clear {
+                glClearColor(16. / 255., 18. / 255., 23. / 255., 1.);
+                glClear(0x4000);
+            }
             self.draw_images(grid, 0);
-            // Image-only screens have no glyphs, text backgrounds or decorations.
-            if grid.images.is_empty()
-                || grid.cells.iter().flatten().any(|cell| {
-                    !cell.text.is_empty() || cell.style != crate::grid::Style::default()
-                })
-            {
+            // Image-only screens skip text batching and cell scans entirely.
+            if grid.has_text && !self.batch.full_front_opaque {
                 self.draw_text(grid);
             } else {
                 self.draw_images(grid, 1);
             }
-            if grid.cursor_visible {
+            if grid.cursor_visible && !self.batch.full_front_opaque {
                 let x = (grid.cursor_x as i32 * self.cell_w) as f32;
                 let y = (grid.cursor_y as i32 * self.cell_h) as f32;
                 let w = self.cell_w as f32;
@@ -1054,20 +1137,22 @@ impl Renderer {
                 glEnd();
             }
             self.draw_images(grid, 2);
-            glDisable(0x0de1);
-            glColor4ub(83, 151, 235, 105);
-            glBegin(7);
-            for y in 0..grid.rows {
-                if let Some(range) = self.selection.range(grid, y) {
-                    quad(
-                        range.start as f32 * self.cell_w as f32,
-                        y as f32 * self.cell_h as f32,
-                        range.len() as f32 * self.cell_w as f32,
-                        self.cell_h as f32,
-                    );
+            if self.selection.active() {
+                glDisable(0x0de1);
+                glColor4ub(83, 151, 235, 105);
+                glBegin(7);
+                for y in 0..grid.rows {
+                    if let Some(range) = self.selection.range(grid, y) {
+                        quad(
+                            range.start as f32 * self.cell_w as f32,
+                            y as f32 * self.cell_h as f32,
+                            range.len() as f32 * self.cell_w as f32,
+                            self.cell_h as f32,
+                        );
+                    }
                 }
+                glEnd();
             }
-            glEnd();
         }
     }
 }

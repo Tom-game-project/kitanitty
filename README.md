@@ -73,15 +73,23 @@ SDL_VIDEODRIVER=offscreen cargo test crop_and_placeholder_pixels -- --ignored
 SHELL=/bin/sh SDL_VIDEODRIVER=offscreen cargo test sdl_key_events_to_pty -- --ignored
 ```
 
-## tmux and docview.nvim
+## tmux, Sixel and docview.nvim
 
-kitanitty supports Kitty graphics source cropping (`x`, `y`, `w`, `h`), virtual placements (`U=1`), and Unicode placeholders (`U+10EEEE` with combining row/column/MSB diacritics and SGR 58/59 underline color placement IDs).
+kitanitty advertises Sixel support via DA1 (`ESC [ ? 1 ; 2 ; 4 c`) and supports Kitty graphics source cropping (`x`, `y`, `w`, `h`), virtual placements (`U=1`), and Unicode placeholders (`U+10EEEE` with combining row/column/MSB diacritics and SGR 58/59 underline color placement IDs).
 
-tmux strips graphics sequences unless passthrough is enabled. Check the active setting and enable passthrough and truecolor (see [patches/tmux.conf.example](patches/tmux.conf.example)):
+To use both Sixel and Kitty graphics inside tmux (3.4+ built with Sixel support), enable passthrough, truecolor (`RGB`), underline colors (`usstyle`), Sixel (`sixel`), and synchronized output (`sync`) as shown in [patches/tmux.conf.example](patches/tmux.conf.example):
 
 ```sh
 tmux show-options -Apv allow-passthrough
-tmux set -g allow-passthrough on
+tmux show-options -s terminal-features
+```
+
+Inside a tmux pane running in kitanitty, verify Sixel and Kitty graphics with:
+
+```sh
+img2sixel image.png
+chafa --format sixel image.png
+kitten icat --transfer-mode=stream --unicode-placeholder=yes image.png
 ```
 
 ## tuiland

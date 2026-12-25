@@ -15,12 +15,12 @@ pub fn size(w: usize, h: usize) -> Option<usize> {
     (w > 0 && h > 0 && w <= 8192 && h <= 8192 && w * h <= LIMIT / 4).then(|| w * h * 4)
 }
 
-// Reusable buffer pool for large image frames (>= 128 KiB) to avoid repeated
-// mmap/munmap page-fault storms in glibc/system allocators.
+// Reusable buffer pool for image frames and chunk staging (>= 32 KiB) to avoid
+// repeated allocator/mmap page-fault churn across multi-tile frames.
 static PIXEL_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-const POOL_MIN: usize = 128 << 10;
+const POOL_MIN: usize = 32 << 10;
 const POOL_MAX_BUF: usize = 16 << 20;
-const POOL_MAX_ITEMS: usize = 24;
+const POOL_MAX_ITEMS: usize = 64;
 
 pub fn take_buffer_dirty(len: usize) -> Vec<u8> {
     if (POOL_MIN..=POOL_MAX_BUF).contains(&len)
@@ -84,10 +84,9 @@ pub fn worker_count() -> usize {
     })
 }
 
-pub fn spawn_decode(job: impl FnOnce() + Send + 'static) {
-    // Use a leaked static WorkerPool cleanly via OnceLock<&'static WorkerPool>.
+fn worker_pool() -> &'static WorkerPool {
     static POOL: OnceLock<&'static WorkerPool> = OnceLock::new();
-    let pool = *POOL.get_or_init(|| {
+    POOL.get_or_init(|| {
         let workers = worker_count();
         let pool: &'static WorkerPool = Box::leak(Box::new(WorkerPool {
             workers,
@@ -113,10 +112,24 @@ pub fn spawn_decode(job: impl FnOnce() + Send + 'static) {
                 });
         }
         pool
-    });
+    })
+}
+
+pub fn spawn_decode(job: impl FnOnce() + Send + 'static) {
+    let pool = worker_pool();
     let mut q = pool.queue.lock().unwrap();
     q.push_back(Box::new(job));
     pool.wake.notify_one();
+}
+
+pub fn spawn_batch(jobs: impl IntoIterator<Item = Job>) {
+    let pool = worker_pool();
+    let mut q = pool.queue.lock().unwrap();
+    let before = q.len();
+    q.extend(jobs);
+    if q.len() > before {
+        pool.wake.notify_all();
+    }
 }
 
 #[derive(Debug)]
@@ -143,6 +156,9 @@ impl Drop for Image {
     }
 }
 impl Image {
+    pub fn is_ready(&self) -> bool {
+        self.storage.get().is_some()
+    }
     pub fn byte_len(&self) -> usize {
         self.w * self.h * if self.rgb { 3 } else { 4 }
     }

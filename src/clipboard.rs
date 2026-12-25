@@ -83,6 +83,9 @@ impl Selection {
         self.active |= changed;
         changed
     }
+    pub fn active(&self) -> bool {
+        self.active
+    }
     pub fn clear(&mut self) -> bool {
         let active = self.active;
         *self = Self::default();
