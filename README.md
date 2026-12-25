@@ -29,6 +29,7 @@ window-height = 600
 window-padding = 0
 scrollback = 5000
 osc52 = write
+# Frames with changed images always wait for the display, text only with vsync = true.
 vsync = false
 
 background = #101217
@@ -165,6 +166,10 @@ ROUNDS=9 LIMIT=5 scripts/perf-gate.sh 81c82bd
 ```
 
 `src/perf.rs` measures parsing, text and image frames up to the finished GPU work. `tests/e2e.rs` starts the real binary and measures complete round trips through the PTY. Timing depends on the machine, so `cargo test` checks amounts of work instead: rows copied per snapshot, geometry rows rebuilt and glyphs loaded per frame, images kept, and buffer memory.
+
+## Flicker check
+
+`scripts/flicker.sh solid|busy|earth|URL` runs Firefox in tuiland in zellij in kitanitty, offscreen and with a temporary profile and session. It drags the page around, reads back every frame, and fails on holes, torn frames or blinking. `earth` needs network access. `KT_FLICKER_W`, `KT_FLICKER_H` and `KT_FLICKER_SECS` change the window size and duration.
 
 ## Image performance checks
 

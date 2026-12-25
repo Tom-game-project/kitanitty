@@ -341,7 +341,7 @@ impl ImageBatch {
         self.visible.extend(0..grid.images.len());
         self.visible.sort_unstable_by_key(|&i| {
             let p = &grid.images[i];
-            std::cmp::Reverse((p.z, p.id, i))
+            std::cmp::Reverse((p.z, p.removed.is_none(), p.id, i))
         });
         let mut bands_all: arrayvec::ArrayVec<(i32, i32), 32> = arrayvec::ArrayVec::new();
         let mut bands_front: arrayvec::ArrayVec<(i32, i32), 32> = arrayvec::ArrayVec::new();
@@ -410,6 +410,10 @@ pub struct Renderer {
     font_size: u32,
     padding_logical: i32,
     pub padding: i32,
+    /// Configured vsync, the current swap interval, and the images of the last shown frame.
+    vsync: bool,
+    interval: c_int,
+    shown: Vec<(u64, i32, i32, usize, usize)>,
     scale_x: f32,
     scale_y: f32,
     baseline: f32,
@@ -599,6 +603,9 @@ impl Renderer {
                 palette: config.palette,
                 font_size: config.font_size,
                 padding_logical: config.padding,
+                vsync: config.vsync,
+                interval: c_int::from(config.vsync),
+                shown: Vec::new(),
                 padding: (config.padding as f32 * scale_x).round() as i32,
                 scale_x,
                 scale_y,
@@ -1200,8 +1207,56 @@ impl Renderer {
     }
     pub fn draw(&mut self, grid: &Grid) {
         self.paint(grid);
+        self.pace(grid);
         // SAFETY: this renderer owns the SDL window and current GL context.
         unsafe { SDL_GL_SwapWindow(self.window) }
+    }
+    /// Without a compositor, a picture swapped in the middle of a scanout is visibly torn. Wait for
+    /// the display when images changed; text alone is shown at once to keep typing fast.
+    fn pace(&mut self, grid: &Grid) {
+        let images = || (grid.images.iter()).map(|p| (p.image.key, p.x, p.y, p.w, p.h));
+        let changed = !images().eq(self.shown.iter().copied());
+        if changed {
+            self.shown.clear();
+            self.shown.extend(images());
+        }
+        let interval = c_int::from(self.vsync || changed);
+        if interval != self.interval {
+            self.interval = interval;
+            // SAFETY: this renderer's GL context is current.
+            unsafe { SDL_GL_SetSwapInterval(interval) };
+        }
+    }
+    /// Paint without showing, and read the picture back: width, height, pixels from the bottom up.
+    #[cfg(test)]
+    pub fn snapshot(&mut self, grid: &Grid) -> (usize, usize, Vec<[u8; 4]>) {
+        unsafe extern "C" {
+            fn glReadPixels(
+                x: i32,
+                y: i32,
+                w: i32,
+                h: i32,
+                format: u32,
+                ty: u32,
+                data: *mut c_void,
+            );
+        }
+        self.paint(grid);
+        let (w, h) = (self.width as usize, self.height as usize);
+        let mut px = vec![[0u8; 4]; w * h];
+        // SAFETY: RGBA8 rows need no padding, and the buffer holds the whole window.
+        unsafe {
+            glReadPixels(
+                0,
+                0,
+                self.width,
+                self.height,
+                0x1908,
+                0x1401,
+                px.as_mut_ptr().cast(),
+            )
+        };
+        (w, h, px)
     }
     /// Bring the geometry in line with the grid. Rows that changed are built straight into their
     /// final place; rows that stayed or scrolled are copied from the previous frame.
@@ -1702,7 +1757,8 @@ fn tuiland_smoke() {
             }
             let mut replies = vec![];
             term.feed(&buf[..len as usize], &mut replies);
-            assert!(replies.is_empty());
+            // tuiland asks whether a frame was read (DSR 5) and expects the answer.
+            pty.write_all(&replies).unwrap();
             if term.synchronized || term.grid.images.is_empty() {
                 continue;
             }
@@ -2718,3 +2774,40 @@ fn perf_bottlenecks() {
 #[cfg(test)]
 #[path = "perf.rs"]
 pub mod perf;
+
+/// Shows a small unmanaged window on the real display for a moment.
+#[cfg(test)]
+#[test]
+#[ignore = "Requires a real display; set SDL_X11_FORCE_OVERRIDE_REDIRECT=1 to keep the focus"]
+fn image_frames_wait_for_the_display() {
+    let mut r = Renderer::from_config(&crate::config::Config {
+        width: 320,
+        height: 200,
+        ..Default::default()
+    })
+    .unwrap();
+    let (cols, rows) = r.grid_dims();
+    let mut time = |images: bool| {
+        let mut t = crate::terminal::Terminal::new(cols, rows, 0);
+        let mut start = std::time::Instant::now();
+        for i in 0..70u32 {
+            if i == 10 {
+                start = std::time::Instant::now();
+            }
+            if images {
+                t.feed(
+                    b"\x1b[H\x1b_Ga=T,i=1,q=2,f=24,s=1,v=1,c=9,r=5,C=1;AAAA\x1b\\",
+                    &mut vec![],
+                );
+            } else {
+                t.feed(format!("\x1b[H{i}").as_bytes(), &mut vec![]);
+            }
+            r.poll(false, false);
+            r.draw(&t.grid);
+        }
+        start.elapsed().as_secs_f64() * 1000.0 / 60.0
+    };
+    let (text, image) = (time(false), time(true));
+    println!("ms per frame: text {text:.2}, image {image:.2}");
+    assert!(image > 4.0 && text < image / 2.0);
+}

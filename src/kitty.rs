@@ -432,19 +432,18 @@ impl Kitty {
         if c.action == b'd' {
             match c.delete {
                 0 | b'a' | b'A' => {
-                    g.images.retain(|p| p.id == 0);
+                    g.remove_images(|p| p.id != 0);
                     self.virtuals.clear();
                     if c.delete == b'A' {
                         self.stored.clear()
                     }
                 }
                 b'i' | b'I' => {
-                    g.images
-                        .retain(|p| p.id != c.id || (c.pid != 0 && p.pid != c.pid));
+                    g.remove_images(|p| p.id == c.id && (c.pid == 0 || p.pid == c.pid));
                     self.virtuals
                         .retain(|&(id, pid), _| id != c.id || (c.pid != 0 && pid != c.pid));
                     if c.delete == b'I'
-                        && !g.images.iter().any(|p| p.id == c.id)
+                        && !g.images.iter().any(|p| p.id == c.id && p.removed.is_none())
                         && !self.virtuals.keys().any(|&(id, _)| id == c.id)
                     {
                         self.stored.remove(&c.id);
@@ -524,7 +523,7 @@ impl Kitty {
                     self.stored.remove(&c.id);
                     self.virtuals.retain(|&(id, _), _| id != c.id);
                     // Sending an ID again replaces the image together with its placements.
-                    g.images.retain(|p| p.id != c.id);
+                    g.remove_images(|p| p.id == c.id);
                     if self.stored.len() >= 4096
                         || self.stored.values().map(|i| i.byte_len()).sum::<usize>() + im.byte_len()
                             > LIMIT * 2
@@ -590,6 +589,7 @@ impl Kitty {
             id: if c.id == 0 { ANONYMOUS } else { c.id },
             pid: c.pid,
             z: c.z,
+            removed: None,
         });
         if !c.keep {
             for _ in 1..h.div_ceil(ch_cell).min(g.rows + 1) {
@@ -651,6 +651,7 @@ impl Kitty {
                 id: r.id,
                 pid: r.pid,
                 z: r.vp.z,
+                removed: None,
             });
         };
         let mut active: Vec<Run<'_>> = Vec::new();
@@ -993,6 +994,7 @@ mod tests {
         assert_eq!(t.grid.images.len(), 2);
         t.feed(b"\x1b_Ga=d,d=I,i=1,q=2\x1b\\\x1b[?2026l", &mut r);
         assert!(!t.synchronized);
+        t.grid.settle_removed(std::time::Instant::now());
         assert_eq!(t.grid.images.len(), 1);
         let p = &t.grid.images[0];
         assert_eq!((p.x, p.y, p.id), (2, 1, 2));

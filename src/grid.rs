@@ -196,6 +196,10 @@ pub struct Grid {
     pub cursor_y: usize,
     pub kitty: crate::kitty::Kitty,
     pub images: Vec<crate::graphics::Placement>,
+    /// Keep deleted images until they are replaced. On during synchronized updates.
+    pub hold_removed: bool,
+    /// Last time a synchronized update placed an image.
+    pub placed_at: Option<std::time::Instant>,
     pub erase_bg: Color,
     pub keyboard_flags: u8,
     pub keyboard_stack: arrayvec::ArrayVec<u8, 16>,
@@ -330,6 +334,8 @@ impl Grid {
             cursor_y: 0,
             kitty: Default::default(),
             images: vec![],
+            hold_removed: false,
+            placed_at: None,
             erase_bg: Color::Default,
             keyboard_flags: 0,
             keyboard_stack: Default::default(),

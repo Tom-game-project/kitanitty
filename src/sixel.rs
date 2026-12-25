@@ -746,6 +746,7 @@ fn place(grid: &mut Grid, image: Arc<Image>) {
         id: 0,
         pid: 0,
         z: 0,
+        removed: None,
     });
     let cell_h = grid.cell_h.max(1);
     for _ in 1..h.div_ceil(cell_h) {

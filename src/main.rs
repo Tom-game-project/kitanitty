@@ -1,5 +1,7 @@
 mod clipboard;
 mod config;
+#[cfg(all(test, target_os = "linux"))]
+mod flicker;
 mod graphics;
 mod grid;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

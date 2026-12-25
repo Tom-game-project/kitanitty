@@ -476,6 +476,7 @@ impl Terminal {
     }
     fn apc(&mut self, data: &[u8], replies: &mut Vec<u8>) {
         let mut kitty = std::mem::take(&mut self.grid.kitty);
+        self.grid.hold_removed = self.synchronized;
         let count = self.grid.images.len() + kitty.virtual_count();
         kitty.handle(&mut self.grid, data, replies);
         self.removed_image |= self.grid.images.len() + kitty.virtual_count() < count;

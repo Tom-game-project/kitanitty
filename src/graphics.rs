@@ -5,6 +5,7 @@ use std::{
         Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 pub const CW: usize = 10;
@@ -389,7 +390,14 @@ pub struct Placement {
     pub id: u32,
     pub pid: u32,
     pub z: i32,
+    /// Set once the image was deleted: how long it may stay on screen without a replacement.
+    pub removed: Option<Instant>,
 }
+/// Longest time a deleted image waits for its replacement.
+pub const REMOVAL_HOLD: Duration = Duration::from_secs(1);
+/// The same while images keep coming, as in a video or a browser. zellij only draws between two
+/// updates of the program, so a busy one can keep the next picture back for seconds.
+pub const STREAM_HOLD: Duration = Duration::from_secs(5);
 /// ID of Kitty images sent without one. Sixel images use 0.
 pub const ANONYMOUS: u32 = u32::MAX;
 
@@ -409,6 +417,9 @@ impl Placement {
 }
 impl crate::grid::Grid {
     pub fn place(&mut self, p: Placement) {
+        if self.hold_removed {
+            self.placed_at = Some(Instant::now());
+        }
         let (cw, ch) = (self.cell_w as i32, self.cell_h as i32);
         // Streams without IDs (video players) would otherwise pile up hidden frames. The previous
         // image may have been found opaque only after its asynchronous decode.
@@ -435,6 +446,67 @@ impl crate::grid::Grid {
             bytes -= self.images.remove(0).image.byte_len();
         }
         self.images.push(p);
+    }
+    /// Delete images. zellij, when it falls behind, ends a synchronized update after deleting the
+    /// old images and sends the new ones in a later update. Showing that would blank the picture,
+    /// so within synchronized updates the images are only marked. See `settle_removed`.
+    pub fn remove_images(&mut self, gone: impl Fn(&Placement) -> bool) {
+        if !self.hold_removed {
+            self.images.retain(|p| !gone(p));
+            return;
+        }
+        let now = Instant::now();
+        let streaming = (self.placed_at).is_some_and(|t| now.duration_since(t) < STREAM_HOLD);
+        let until = now + if streaming { STREAM_HOLD } else { REMOVAL_HOLD };
+        for p in self.images.iter_mut().filter(|p| gone(p)) {
+            p.removed.get_or_insert(until);
+        }
+    }
+    /// Drop the deleted images that have been replaced or have waited long enough. Text below any
+    /// of them means that the program is really done with its pictures: then all go at once.
+    pub fn settle_removed(&mut self, now: Instant) {
+        if self.images.iter().all(|p| p.removed.is_none()) {
+            return;
+        }
+        let (cw, ch) = (self.cell_w.max(1) as i32, self.cell_h.max(1) as i32);
+        let text = self.has_text
+            && self.images.iter().filter(|p| p.removed.is_some()).any(|p| {
+                let rows = p.y.max(0)..(p.y + (p.h as i32 + ch - 1) / ch).min(self.rows as i32);
+                let cols = p.x.max(0)..(p.x + (p.w as i32 + cw - 1) / cw).min(self.cols as i32);
+                rows.into_iter().any(|y| {
+                    (cols.start..cols.end)
+                        .any(|x| !self.cells[y as usize][x as usize].text.trim().is_empty())
+                })
+            });
+        let area = |p: &Placement| {
+            let (x, y) = (p.x * cw, p.y * ch);
+            [x, y, x + p.w as i32, y + p.h as i32]
+        };
+        let live: Vec<(usize, [i32; 4])> = (self.images.iter().enumerate())
+            .filter(|(_, p)| p.removed.is_none())
+            .map(|(i, p)| (i, area(p)))
+            .collect();
+        let mut index = 0;
+        self.images.retain(|p| {
+            let i = index;
+            index += 1;
+            let Some(until) = p.removed else { return true };
+            let a = area(p);
+            // Newer images replace it as soon as they touch it, others only if they leave no hole.
+            let replaced = live.iter().any(|&(j, b)| {
+                if j > i {
+                    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+                } else {
+                    b[0] <= a[0] && b[1] <= a[1] && b[2] >= a[2] && b[3] >= a[3]
+                }
+            });
+            !text && !replaced && now < until
+        });
+    }
+    /// Time until the first deleted image has to go.
+    pub fn removal_due(&self, now: Instant) -> Option<Duration> {
+        let first = self.images.iter().filter_map(|p| p.removed).min()?;
+        Some(first.saturating_duration_since(now))
     }
     pub fn shift_images(&mut self, top: usize, bottom: usize, delta: i32) {
         let cell_h = self.cell_h.max(1);

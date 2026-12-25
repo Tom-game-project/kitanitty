@@ -239,6 +239,8 @@ pub fn run(
             if frame_end {
                 removed_at = None;
             }
+            let now = Instant::now();
+            pending |= terminal.grid.removal_due(now) == Some(Duration::ZERO);
             let deferred = removed_at.is_some_and(|t| t.elapsed() < hold(&terminal));
             // Publish before parsing another synchronized frame. Coalesce
             // bursts of ordinary output while always flushing on idle.
@@ -248,6 +250,7 @@ pub fn run(
                 && (n <= 0 || frame_end || last_frame.elapsed() >= Duration::from_millis(2))
             {
                 removed_at = None;
+                terminal.grid.settle_removed(now);
                 publish(&mut terminal, mailbox, &wake);
                 pending = false;
                 last_frame = Instant::now();
@@ -268,7 +271,7 @@ pub fn run(
         } else if pending {
             Some(Duration::ZERO)
         } else {
-            None
+            terminal.grid.removal_due(Instant::now())
         };
         let timeout = timeout.map_or(-1, |t| t.as_millis() as i32 + 1);
         let mut fds = [
@@ -385,6 +388,57 @@ mod tests {
         assert!(start.elapsed() >= crate::terminal::SYNC_TIMEOUT.mul_f32(0.9));
     }
     /// Input larger than the PTY buffer arrives complete and in order.
+    /// zellij ends an update after deleting the old pictures when it cannot send the new ones yet.
+    #[test]
+    fn deleted_images_stay_until_replaced() {
+        let image = |id: u32| format!("\x1b_Ga=t,q=2,f=24,s=1,v=1,i={id};AAAA\x1b\\");
+        let place = |id: u32| format!("\x1b_Ga=p,q=2,i={id},p={id},c=4,r=2,C=1\x1b\\");
+        let delete = |id: u32| format!("\x1b_Ga=d,q=2,d=I,i={id}\x1b\\");
+        let mut t = Terminal::new(20, 5, 0);
+        let mut update = |body: String| {
+            t.feed(
+                format!("\x1b[?2026h{body}\x1b[?2026l").as_bytes(),
+                &mut vec![],
+            );
+            t.grid.settle_removed(Instant::now());
+            (t.grid.images.iter())
+                .map(|p| (p.id, p.removed.is_some()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(update(image(1) + &place(1)), [(1, false)]);
+        assert_eq!(update(delete(1)), [(1, true)]);
+        // Unrelated output does not end the wait, the replacement does.
+        assert_eq!(update("\x1b[5;1Hstatus\x1b[H".into()), [(1, true)]);
+        assert_eq!(update(image(2) + &place(2)), [(2, false)]);
+        // Deleting what another image hides or replaces needs no wait.
+        assert_eq!(update(image(3) + &place(3) + &delete(2)), [(3, false)]);
+        // Text in place of the picture, or clearing the screen, shows at once.
+        assert_eq!(update(delete(3)), [(3, true)]);
+        assert_eq!(update("$ ".into()), []);
+        update("\x1b[2J\x1b[H".to_owned() + &image(4) + &place(4));
+        assert_eq!(update(delete(4) + "\x1b[2J"), []);
+        // Nothing comes: the deadline ends it.
+        update(image(5) + &place(5) + &delete(5));
+        let now = Instant::now();
+        assert!(t.grid.removal_due(now).unwrap() > Duration::ZERO);
+        let later = now + crate::graphics::STREAM_HOLD;
+        assert_eq!(t.grid.removal_due(later), Some(Duration::ZERO));
+        t.grid.settle_removed(later);
+        assert!(t.grid.images.is_empty() && t.grid.removal_due(later).is_none());
+        // A picture that stood still for a while does not wait as long.
+        t.grid.placed_at = None;
+        t.feed(b"\x1b[?2026h", &mut vec![]);
+        t.feed((image(7) + &place(7)).as_bytes(), &mut vec![]);
+        t.grid.placed_at = None;
+        t.feed((delete(7) + "\x1b[?2026l").as_bytes(), &mut vec![]);
+        let due = t.grid.removal_due(Instant::now()).unwrap();
+        assert!(due <= crate::graphics::REMOVAL_HOLD);
+        t.grid.settle_removed(Instant::now() + due);
+        assert!(t.grid.images.is_empty());
+        // Outside synchronized updates a deletion is final.
+        t.feed((image(6) + &place(6) + &delete(6)).as_bytes(), &mut vec![]);
+        assert!(t.grid.images.is_empty());
+    }
     #[test]
     fn large_input_is_delivered() {
         let input: Vec<u8> = (0..300_000u32).map(|i| b'a' + (i % 23) as u8).collect();
