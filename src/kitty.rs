@@ -520,14 +520,16 @@ impl Kitty {
             }
             return Some(());
         };
+        let cw_cell = g.cell_w.max(1);
+        let ch_cell = g.cell_h.max(1);
         if c.unicode {
             if c.id == 0 {
                 return None;
             }
             let (cols, rows) = match (c.cols, c.rows) {
-                (0, 0) => (cw.div_ceil(CW).max(1), ch.div_ceil(CH).max(1)),
-                (cols, 0) => (cols, (cols * CW * ch).div_ceil(cw * CH).max(1)),
-                (0, rows) => ((rows * CH * cw).div_ceil(ch * CW).max(1), rows),
+                (0, 0) => (cw.div_ceil(cw_cell).max(1), ch.div_ceil(ch_cell).max(1)),
+                (cols, 0) => (cols, (cols * cw_cell * ch).div_ceil(cw * ch_cell).max(1)),
+                (0, rows) => ((rows * ch_cell * cw).div_ceil(ch * cw_cell).max(1), rows),
                 (cols, rows) => (cols, rows),
             };
             let key = (c.id, c.pid);
@@ -548,9 +550,9 @@ impl Kitty {
         }
         let (w, h) = match (c.cols, c.rows) {
             (0, 0) => (cw, ch),
-            (cols, 0) => (cols * CW, (cols * CW * ch).div_ceil(cw).max(1)),
-            (0, rows) => ((rows * CH * cw).div_ceil(ch).max(1), rows * CH),
-            (cols, rows) => (cols * CW, rows * CH),
+            (cols, 0) => (cols * cw_cell, (cols * cw_cell * ch).div_ceil(cw).max(1)),
+            (0, rows) => ((rows * ch_cell * cw).div_ceil(ch).max(1), rows * ch_cell),
+            (cols, rows) => (cols * cw_cell, rows * ch_cell),
         };
         g.place(Placement {
             image,
@@ -564,10 +566,10 @@ impl Kitty {
             z: c.z,
         });
         if !c.keep {
-            for _ in 1..h.div_ceil(CH).min(g.rows + 1) {
+            for _ in 1..h.div_ceil(ch_cell).min(g.rows + 1) {
                 g.linefeed()
             }
-            g.cursor_x = (g.cursor_x + w.div_ceil(CW)).min(g.cols - 1);
+            g.cursor_x = (g.cursor_x + w.div_ceil(cw_cell)).min(g.cols - 1);
         }
         Some(())
     }
@@ -584,10 +586,18 @@ impl Kitty {
             .min_by_key(|&(&(_, vpid), _)| vpid)
             .map(|(&(_, vpid), vp)| (vpid, vp))
     }
-    pub fn resolve_virtual(&self, cells: &VecDeque<Vec<Cell>>, out: &mut Vec<Placement>) {
+    pub fn resolve_virtual(
+        &self,
+        cells: &VecDeque<Vec<Cell>>,
+        cell_w: usize,
+        cell_h: usize,
+        out: &mut Vec<Placement>,
+    ) {
         if self.virtuals.is_empty() {
             return;
         }
+        let cw_cell = cell_w.max(1);
+        let ch_cell = cell_h.max(1);
         struct Run<'a> {
             id: u32,
             pid: u32,
@@ -609,8 +619,8 @@ impl Kitty {
                 image: r.vp.image.clone(),
                 x: r.x as i32,
                 y: r.y as i32,
-                w: r.cols * CW,
-                h: r.rows * CH,
+                w: r.cols * cw_cell,
+                h: r.rows * ch_cell,
                 src: [u0, v0, u1, v1],
                 id: r.id,
                 pid: r.pid,

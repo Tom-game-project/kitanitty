@@ -6,6 +6,16 @@ use std::{
     ptr,
 };
 
+#[repr(C)]
+struct SdlRect {
+    x: c_int,
+    y: c_int,
+    w: c_int,
+    h: c_int,
+}
+
+const ATLAS_SIZE: i32 = 2048;
+
 #[link(name = "SDL2")]
 unsafe extern "C" {
     fn SDL_Init(flags: u32) -> c_int;
@@ -19,19 +29,36 @@ unsafe extern "C" {
         flags: u32,
     ) -> *mut c_void;
     fn SDL_DestroyWindow(window: *mut c_void);
+    fn SDL_SetWindowTitle(window: *mut c_void, title: *const c_char);
+    fn SDL_GetWindowSize(window: *mut c_void, w: *mut c_int, h: *mut c_int);
+    fn SDL_GL_GetDrawableSize(window: *mut c_void, w: *mut c_int, h: *mut c_int);
     fn SDL_GL_CreateContext(window: *mut c_void) -> *mut c_void;
     fn SDL_GL_DeleteContext(context: *mut c_void);
     fn SDL_GL_SwapWindow(window: *mut c_void);
     fn SDL_GL_SetSwapInterval(interval: c_int) -> c_int;
     fn SDL_PollEvent(event: *mut u8) -> c_int;
+    fn SDL_WaitEventTimeout(event: *mut u8, timeout: c_int) -> c_int;
+    fn SDL_RegisterEvents(numevents: c_int) -> u32;
+    fn SDL_PushEvent(event: *mut u8) -> c_int;
     fn SDL_GetError() -> *const c_char;
     fn SDL_StartTextInput();
+    fn SDL_SetTextInputRect(rect: *const SdlRect);
     fn SDL_GetModState() -> c_int;
     fn SDL_GetMouseState(x: *mut i32, y: *mut i32) -> u32;
     #[cfg(test)]
     fn SDL_GetWindowID(window: *mut c_void) -> u32;
-    #[cfg(test)]
-    fn SDL_PushEvent(event: *mut u8) -> c_int;
+}
+
+pub fn push_wake_event(event_type: u32) {
+    if event_type == u32::MAX {
+        return;
+    }
+    let mut raw = [0u64; 8];
+    raw[0] = u64::from(event_type);
+    // SAFETY: SDL_PushEvent is thread-safe and reads the 56-byte SDL_Event struct.
+    unsafe {
+        let _ = SDL_PushEvent(raw.as_mut_ptr().cast());
+    }
 }
 #[cfg_attr(target_os = "linux", link(name = "GL"))]
 #[cfg_attr(target_os = "macos", link(name = "OpenGL", kind = "framework"))]
@@ -215,7 +242,10 @@ pub enum Event {
     Copy,
     Paste,
     Quit,
-    Resize(i32, i32),
+    Expose,
+    Resize,
+    ScrollPage(isize),
+    Focus(bool),
     Input(Vec<u8>),
 
     Mouse {
@@ -224,6 +254,7 @@ pub enum Event {
         code: u8,
         down: bool,
         shift: bool,
+        clicks: u8,
     },
 }
 struct Texture {
@@ -242,7 +273,15 @@ struct ImageBatch {
     full_front_opaque: bool,
 }
 impl ImageBatch {
-    fn prepare(&mut self, grid: &Grid, width: i32, height: i32) {
+    fn prepare(
+        &mut self,
+        grid: &Grid,
+        width: i32,
+        height: i32,
+        padding: i32,
+        cell_w: i32,
+        cell_h: i32,
+    ) {
         self.covered.clear();
         self.live.clear();
         self.visible.clear();
@@ -261,8 +300,8 @@ impl ImageBatch {
         let mut bands_front: arrayvec::ArrayVec<(i32, i32), 32> = arrayvec::ArrayVec::new();
         self.visible.retain(|&index| {
             let p = &grid.images[index];
-            let x = p.x * crate::graphics::CW as i32;
-            let y = p.y * crate::graphics::CH as i32;
+            let x = padding + p.x * cell_w;
+            let y = padding + p.y * cell_h;
             let rect = (x, y, p.w, p.h);
             if x >= width
                 || y >= height
@@ -319,6 +358,15 @@ impl ImageBatch {
 pub struct Renderer {
     suppress_text: bool,
     pub selection: crate::clipboard::Selection,
+    pub palette: crate::config::Palette,
+    font_size: u32,
+    padding_logical: i32,
+    pub padding: i32,
+    scale_x: f32,
+    scale_y: f32,
+    baseline: f32,
+    wake_event: u32,
+    last_ime_rect: (i32, i32, i32, i32),
     window: *mut c_void,
     context: *mut c_void,
     library: *mut c_void,
@@ -370,20 +418,24 @@ fn lines(text: &str) -> Option<u8> {
     })
 }
 impl Renderer {
+    #[cfg(test)]
     pub fn new() -> Result<Self, String> {
+        Self::from_config(&crate::config::Config::default())
+    }
+    pub fn from_config(config: &crate::config::Config) -> Result<Self, String> {
         // SAFETY: SDL, OpenGL, and FreeType calls are made on this thread with valid handles.
         unsafe {
             if SDL_Init(0x20) != 0 {
                 return Err(error());
             }
-            let width = 960;
-            let height = 600;
+            let req_w = config.width.max(160);
+            let req_h = config.height.max(100);
             let window = SDL_CreateWindow(
                 c"kitanitty".as_ptr(),
                 100,
                 100,
-                width,
-                height,
+                req_w,
+                req_h,
                 0x02 | 0x20 | 0x2000,
             );
             if window.is_null() {
@@ -393,13 +445,26 @@ impl Renderer {
             if context.is_null() {
                 return Err(error());
             }
-            SDL_GL_SetSwapInterval(0);
+            SDL_GL_SetSwapInterval(if config.vsync { 1 } else { 0 });
             SDL_StartTextInput();
+            let wake_event = SDL_RegisterEvents(1);
+
+            let (mut win_w, mut win_h) = (req_w, req_h);
+            let (mut draw_w, mut draw_h) = (req_w, req_h);
+            SDL_GetWindowSize(window, &mut win_w, &mut win_h);
+            SDL_GL_GetDrawableSize(window, &mut draw_w, &mut draw_h);
+            if draw_w <= 0 || draw_h <= 0 {
+                draw_w = req_w;
+                draw_h = req_h;
+            }
+            let scale_x = (draw_w as f32 / win_w.max(1) as f32).max(1.0);
+            let scale_y = (draw_h as f32 / win_h.max(1) as f32).max(1.0);
+
             let mut library = ptr::null_mut();
             if FT_Init_FreeType(&mut library) != 0 {
                 return Err("FreeType initialization failed".into());
             }
-            let path = std::env::var("KITANITTY_FONT").unwrap_or_else(|_| {
+            let path = config.font.clone().unwrap_or_else(|| {
                 if cfg!(target_os = "macos") {
                     "/System/Library/Fonts/Menlo.ttc".into()
                 } else {
@@ -419,13 +484,12 @@ impl Renderer {
             if FT_New_Face(library, path.as_ptr(), 0, &mut face) != 0 {
                 return Err(format!("cannot load font: {}", path.to_string_lossy()));
             }
-            FT_Set_Pixel_Sizes(face, 0, 16);
             let mut fallbacks = Vec::new();
-            let paths = if cfg!(target_os = "macos") {
+            let builtin_paths: &[&str] = if cfg!(target_os = "macos") {
                 &[
                     "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
                     "/System/Library/Fonts/Apple Symbols.ttf",
-                ][..]
+                ]
             } else {
                 &[
                     "/usr/share/fonts/OTF/ipag.ttf",
@@ -433,17 +497,20 @@ impl Renderer {
                     "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
                     "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
                     "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
-                ][..]
+                ]
             };
-            for file in paths {
-                let name = CString::new(*file).unwrap();
+            for file in config
+                .font_fallbacks
+                .iter()
+                .map(String::as_str)
+                .chain(builtin_paths.iter().copied())
+            {
+                let Ok(name) = CString::new(file) else {
+                    continue;
+                };
                 let mut fallback = ptr::null_mut();
                 if FT_New_Face(library, name.as_ptr(), 0, &mut fallback) == 0 {
-                    if FT_Set_Pixel_Sizes(fallback, 0, 16) == 0 {
-                        fallbacks.push(fallback)
-                    } else {
-                        FT_Done_Face(fallback);
-                    }
+                    fallbacks.push(fallback);
                 }
             }
             let mut texture = 0;
@@ -456,8 +523,8 @@ impl Renderer {
                 0x0de1,
                 0,
                 0x1906,
-                1024,
-                1024,
+                ATLAS_SIZE,
+                ATLAS_SIZE,
                 0,
                 0x1906,
                 0x1401,
@@ -466,13 +533,22 @@ impl Renderer {
             glPixelStorei(0x0cf5, 4);
             glEnable(0x0be2);
             glBlendFunc(0x0302, 0x0303);
-            Ok(Self {
+            let mut renderer = Self {
                 suppress_text: false,
                 window,
                 context,
                 library,
                 face,
                 selection: Default::default(),
+                palette: config.palette,
+                font_size: config.font_size,
+                padding_logical: config.padding,
+                padding: (config.padding as f32 * scale_x).round() as i32,
+                scale_x,
+                scale_y,
+                baseline: config.font_size as f32 * scale_y,
+                wake_event,
+                last_ime_rect: (0, 0, 0, 0),
                 fallbacks,
                 images: HashMap::new(),
                 batch: ImageBatch::default(),
@@ -486,11 +562,131 @@ impl Renderer {
                 atlas_x: 0,
                 atlas_y: 0,
                 atlas_row_h: 0,
-                width,
-                height,
+                width: draw_w,
+                height: draw_h,
                 cell_w: crate::graphics::CW as i32,
                 cell_h: crate::graphics::CH as i32,
-            })
+            };
+            renderer.apply_font_metrics();
+            Ok(renderer)
+        }
+    }
+    fn apply_font_metrics(&mut self) {
+        let pixel_size = (self.font_size as f32 * self.scale_y)
+            .round()
+            .clamp(6.0, 256.0) as u32;
+        // SAFETY: face and fallback faces are owned by this Renderer on the main thread.
+        unsafe {
+            FT_Set_Pixel_Sizes(self.face, 0, pixel_size);
+            self.fallbacks.retain(|&fb| {
+                if FT_Set_Pixel_Sizes(fb, 0, pixel_size) == 0 {
+                    true
+                } else {
+                    FT_Done_Face(fb);
+                    false
+                }
+            });
+            let mut cell_w = ((pixel_size as f32 * 0.625).round() as i32).max(1);
+            if FT_Load_Char(self.face, '0' as usize, 0) == 0 {
+                let adv = ((*(*self.face).glyph).advance[0] + 32) >> 6;
+                if adv > 0 {
+                    cell_w = adv as i32;
+                }
+            }
+            let upem = (*self.face).units_per_em;
+            let (cell_h, baseline) = if upem > 0 {
+                let scale = pixel_size as f32 / f32::from(upem);
+                let asc = (f32::from((*self.face).ascender) * scale).ceil();
+                let desc = (f32::from(-(*self.face).descender) * scale).ceil().max(0.0);
+                let h_raw = (f32::from((*self.face).height) * scale)
+                    .ceil()
+                    .max(asc + desc);
+                let cell_h = (h_raw as i32).max(pixel_size as i32).max(1);
+                let pad_top = ((cell_h as f32 - (asc + desc)) * 0.5).max(0.0);
+                (cell_h, (asc + pad_top).round())
+            } else {
+                (
+                    ((pixel_size as f32 * 1.25).round() as i32).max(1),
+                    pixel_size as f32,
+                )
+            };
+            self.cell_w = cell_w;
+            self.cell_h = cell_h;
+            self.baseline = baseline;
+            self.padding = (self.padding_logical as f32 * self.scale_x).round() as i32;
+        }
+        self.glyphs.clear();
+        self.ascii_glyphs = [None; 128];
+        self.ascii_loaded = [false; 128];
+        self.atlas_x = 0;
+        self.atlas_y = 0;
+        self.atlas_row_h = 0;
+    }
+    pub fn refresh_drawable_size(&mut self) -> bool {
+        let (mut win_w, mut win_h) = (0, 0);
+        let (mut draw_w, mut draw_h) = (0, 0);
+        // SAFETY: window is valid on the main thread.
+        unsafe {
+            SDL_GetWindowSize(self.window, &mut win_w, &mut win_h);
+            SDL_GL_GetDrawableSize(self.window, &mut draw_w, &mut draw_h);
+        }
+        if draw_w <= 0 || draw_h <= 0 {
+            return false;
+        }
+        let next_sx = (draw_w as f32 / win_w.max(1) as f32).max(1.0);
+        let next_sy = (draw_h as f32 / win_h.max(1) as f32).max(1.0);
+        let dpi_changed =
+            (next_sx - self.scale_x).abs() > 0.01 || (next_sy - self.scale_y).abs() > 0.01;
+        let size_changed = draw_w != self.width || draw_h != self.height;
+        self.width = draw_w;
+        self.height = draw_h;
+        self.scale_x = next_sx;
+        self.scale_y = next_sy;
+        if dpi_changed {
+            self.apply_font_metrics();
+        }
+        size_changed || dpi_changed
+    }
+    pub fn grid_dims(&self) -> (usize, usize) {
+        let cols = ((self.width - 2 * self.padding) / self.cell_w).max(1) as usize;
+        let rows = ((self.height - 2 * self.padding) / self.cell_h).max(1) as usize;
+        (cols, rows)
+    }
+    pub fn cell_at(&self, px: i32, py: i32, cols: usize, rows: usize) -> (usize, usize) {
+        let col =
+            ((px - self.padding) / self.cell_w).clamp(0, cols.saturating_sub(1) as i32) as usize;
+        let row =
+            ((py - self.padding) / self.cell_h).clamp(0, rows.saturating_sub(1) as i32) as usize;
+        (row, col)
+    }
+    pub fn wake_event(&self) -> u32 {
+        self.wake_event
+    }
+    pub fn set_title(&self, title: &str) {
+        let text = if title.is_empty() { "kitanitty" } else { title };
+        if let Ok(cstr) = CString::new(text) {
+            // SAFETY: window is owned by this Renderer on the main thread.
+            unsafe { SDL_SetWindowTitle(self.window, cstr.as_ptr()) }
+        }
+    }
+    pub fn update_ime_rect(&mut self, grid: &Grid) {
+        let lx = ((self.padding + grid.cursor_x as i32 * self.cell_w) as f32 / self.scale_x).round()
+            as i32;
+        let ly = ((self.padding + grid.cursor_y as i32 * self.cell_h) as f32 / self.scale_y).round()
+            as i32;
+        let lw = (self.cell_w as f32 / self.scale_x).round().max(1.0) as i32;
+        let lh = (self.cell_h as f32 / self.scale_y).round().max(1.0) as i32;
+        let rect = (lx, ly, lw, lh);
+        if rect != self.last_ime_rect {
+            self.last_ime_rect = rect;
+            let sdl_rect = SdlRect {
+                x: lx,
+                y: ly,
+                w: lw,
+                h: lh,
+            };
+            // SAFETY: called on the main SDL thread with a valid stack SdlRect.
+            unsafe { SDL_SetTextInputRect(&sdl_rect) }
         }
     }
     fn decode_key_or_text(
@@ -498,6 +694,7 @@ impl Renderer {
         bytes: &[u8],
         app: bool,
         extended: bool,
+        allow_scroll_keys: bool,
         out: &mut Vec<Event>,
     ) -> bool {
         let kind = u32::from_ne_bytes(bytes[0..4].try_into().unwrap());
@@ -527,6 +724,20 @@ impl Renderer {
                     }
                     return true;
                 }
+                let shift = modifiers & 3 != 0;
+                let ctrl = modifiers & 0xc0 != 0;
+                let alt = modifiers & 0x300 != 0;
+                if allow_scroll_keys && shift && !ctrl && !alt {
+                    let scan = key - (1 << 30);
+                    if scan == 75 {
+                        out.push(Event::ScrollPage(1));
+                        return true;
+                    }
+                    if scan == 78 {
+                        out.push(Event::ScrollPage(-1));
+                        return true;
+                    }
+                }
                 if let Some(seq) = crate::keys::encode(key, modifiers, app, extended) {
                     *suppress_text = (32..=126).contains(&key);
                     out.push(Event::Input(seq));
@@ -536,64 +747,116 @@ impl Renderer {
             _ => false,
         }
     }
+    fn handle_sdl_event(
+        &mut self,
+        bytes: &[u8],
+        app: bool,
+        extended: bool,
+        allow_scroll_keys: bool,
+        out: &mut Vec<Event>,
+    ) {
+        if Self::decode_key_or_text(
+            &mut self.suppress_text,
+            bytes,
+            app,
+            extended,
+            allow_scroll_keys,
+            out,
+        ) {
+            return;
+        }
+        let kind = u32::from_ne_bytes(bytes[0..4].try_into().unwrap());
+        if kind == self.wake_event {
+            return;
+        }
+        match kind {
+            0x100 => out.push(Event::Quit),
+            0x200 => match bytes[12] {
+                3 => out.push(Event::Expose),
+                5 | 6 => out.push(Event::Resize),
+                12 => out.push(Event::Focus(true)),
+                13 => out.push(Event::Focus(false)),
+                _ => {}
+            },
+            0x401 | 0x402 => {
+                let code = match bytes[16] {
+                    1..=3 => bytes[16] - 1,
+                    _ => return,
+                };
+                let lx = i32::from_ne_bytes(bytes[20..24].try_into().unwrap());
+                let ly = i32::from_ne_bytes(bytes[24..28].try_into().unwrap());
+                let clicks = if kind == 0x401 { bytes[18].max(1) } else { 1 };
+                // SAFETY: SDL_GetModState is valid on the main thread.
+                let shift = unsafe { SDL_GetModState() & 3 != 0 };
+                out.push(Event::Mouse {
+                    shift,
+                    x: (lx as f32 * self.scale_x).round() as i32,
+                    y: (ly as f32 * self.scale_y).round() as i32,
+                    code,
+                    down: kind == 0x401,
+                    clicks,
+                });
+            }
+            0x400 => {
+                let buttons = u32::from_ne_bytes(bytes[16..20].try_into().unwrap());
+                let lx = i32::from_ne_bytes(bytes[20..24].try_into().unwrap());
+                let ly = i32::from_ne_bytes(bytes[24..28].try_into().unwrap());
+                // SAFETY: SDL_GetModState is valid on the main thread.
+                let shift = unsafe { SDL_GetModState() & 3 != 0 };
+                out.push(Event::Mouse {
+                    shift,
+                    x: (lx as f32 * self.scale_x).round() as i32,
+                    y: (ly as f32 * self.scale_y).round() as i32,
+                    code: 32 + (buttons & 7).trailing_zeros().min(3) as u8,
+                    down: true,
+                    clicks: 1,
+                });
+            }
+            0x403 => {
+                let mut lx = 0;
+                let mut ly = 0;
+                // SAFETY: called on the main SDL thread with writable pointers.
+                let shift = unsafe {
+                    SDL_GetMouseState(&mut lx, &mut ly);
+                    SDL_GetModState() & 3 != 0
+                };
+                let wheel = i32::from_ne_bytes(bytes[20..24].try_into().unwrap());
+                if wheel != 0 {
+                    out.push(Event::Mouse {
+                        shift,
+                        x: (lx as f32 * self.scale_x).round() as i32,
+                        y: (ly as f32 * self.scale_y).round() as i32,
+                        code: if wheel > 0 { 64 } else { 65 },
+                        down: true,
+                        clicks: 1,
+                    })
+                }
+            }
+            _ => {}
+        }
+    }
+    #[cfg(test)]
     pub fn poll(&mut self, app: bool, extended: bool) -> Vec<Event> {
+        self.poll_wait(app, extended, false, 0)
+    }
+    pub fn poll_wait(
+        &mut self,
+        app: bool,
+        extended: bool,
+        allow_scroll_keys: bool,
+        wait_ms: i32,
+    ) -> Vec<Event> {
         let mut out = Vec::new();
         let mut raw = [0u64; 8];
-        // SAFETY: SDL_PollEvent writes at most SDL_Event's 56 bytes into 64 aligned bytes.
+        // SAFETY: SDL_WaitEventTimeout / SDL_PollEvent write at most 56 bytes into 64 aligned bytes.
         unsafe {
+            if wait_ms > 0 && SDL_WaitEventTimeout(raw.as_mut_ptr().cast(), wait_ms) != 0 {
+                let bytes = std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), 64);
+                self.handle_sdl_event(bytes, app, extended, allow_scroll_keys, &mut out);
+            }
             while SDL_PollEvent(raw.as_mut_ptr().cast()) != 0 {
                 let bytes = std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), 64);
-                if Self::decode_key_or_text(&mut self.suppress_text, bytes, app, extended, &mut out)
-                {
-                    continue;
-                }
-                let kind = u32::from_ne_bytes(bytes[0..4].try_into().unwrap());
-                match kind {
-                    0x100 => out.push(Event::Quit),
-                    0x200 if bytes[12] == 5 || bytes[12] == 6 => {
-                        let w = i32::from_ne_bytes(bytes[16..20].try_into().unwrap());
-                        let h = i32::from_ne_bytes(bytes[20..24].try_into().unwrap());
-                        out.push(Event::Resize(w, h));
-                    }
-                    0x401 | 0x402 => {
-                        out.push(Event::Mouse {
-                            shift: SDL_GetModState() & 3 != 0,
-                            x: i32::from_ne_bytes(bytes[20..24].try_into().unwrap()),
-                            y: i32::from_ne_bytes(bytes[24..28].try_into().unwrap()),
-                            code: match bytes[16] {
-                                1..=3 => bytes[16] - 1,
-                                _ => continue,
-                            },
-                            down: kind == 0x401,
-                        });
-                    }
-                    0x400 => {
-                        let buttons = u32::from_ne_bytes(bytes[16..20].try_into().unwrap());
-                        out.push(Event::Mouse {
-                            shift: SDL_GetModState() & 3 != 0,
-                            x: i32::from_ne_bytes(bytes[20..24].try_into().unwrap()),
-                            y: i32::from_ne_bytes(bytes[24..28].try_into().unwrap()),
-                            code: 32 + (buttons & 7).trailing_zeros().min(3) as u8,
-                            down: true,
-                        });
-                    }
-                    0x403 => {
-                        let mut x = 0;
-                        let mut y = 0;
-                        SDL_GetMouseState(&mut x, &mut y);
-                        let wheel = i32::from_ne_bytes(bytes[20..24].try_into().unwrap());
-                        if wheel != 0 {
-                            out.push(Event::Mouse {
-                                shift: SDL_GetModState() & 3 != 0,
-                                x,
-                                y,
-                                code: if wheel > 0 { 64 } else { 65 },
-                                down: true,
-                            })
-                        }
-                    }
-                    _ => {}
-                }
+                self.handle_sdl_event(bytes, app, extended, allow_scroll_keys, &mut out);
             }
         }
         out
@@ -637,17 +900,17 @@ impl Renderer {
                 || h == 0
                 || bitmap.pixel_mode != 2
                 || bitmap.pitch.unsigned_abs() < bitmap.width
-                || w >= 1024
-                || h >= 1024
+                || w >= ATLAS_SIZE
+                || h >= ATLAS_SIZE
             {
                 return None;
             }
-            if self.atlas_x + w + 1 >= 1024 {
+            if self.atlas_x + w + 1 >= ATLAS_SIZE {
                 self.atlas_x = 0;
                 self.atlas_y += self.atlas_row_h + 1;
                 self.atlas_row_h = 0;
             }
-            if self.atlas_y + h + 1 >= 1024 {
+            if self.atlas_y + h + 1 >= ATLAS_SIZE {
                 return None;
             }
             let mut pixels = vec![0u8; (w * h) as usize];
@@ -673,11 +936,12 @@ impl Renderer {
                 pixels.as_ptr().cast(),
             );
             glPixelStorei(0x0cf5, 4);
+            let inv_atlas = 1.0 / ATLAS_SIZE as f32;
             let glyph = Glyph {
-                u0: self.atlas_x as f32 / 1024.0,
-                v0: self.atlas_y as f32 / 1024.0,
-                u1: (self.atlas_x + w) as f32 / 1024.0,
-                v1: (self.atlas_y + h) as f32 / 1024.0,
+                u0: self.atlas_x as f32 * inv_atlas,
+                v0: self.atlas_y as f32 * inv_atlas,
+                u1: (self.atlas_x + w) as f32 * inv_atlas,
+                v1: (self.atlas_y + h) as f32 * inv_atlas,
                 w: w as f32,
                 h: h as f32,
                 left: slot.bitmap_left as f32,
@@ -690,7 +954,14 @@ impl Renderer {
     }
     fn prepare_images(&mut self, grid: &Grid) {
         let batch = &mut self.batch;
-        batch.prepare(grid, self.width, self.height);
+        batch.prepare(
+            grid,
+            self.width,
+            self.height,
+            self.padding,
+            self.cell_w,
+            self.cell_h,
+        );
         // Reuse only within this paint. No spare GPU storage survives a frame.
         for (_, tex) in self.images.extract_if(|key, _| !batch.live.contains(key)) {
             batch.retired.push(tex);
@@ -834,8 +1105,8 @@ impl Renderer {
                     };
                     glBindTexture(0x0de1, tex_name);
                     let [u0, v0, u1, v1] = p.src;
-                    let x0 = (p.x * self.cell_w) as f32;
-                    let y0 = (p.y * self.cell_h) as f32;
+                    let x0 = (self.padding + p.x * self.cell_w) as f32;
+                    let y0 = (self.padding + p.y * self.cell_h) as f32;
                     let x1 = x0 + p.w as f32;
                     let y1 = y0 + p.h as f32;
                     glBegin(7);
@@ -874,18 +1145,21 @@ impl Renderer {
         self.bg_verts.clear();
         self.glyph_verts.clear();
         self.deco_verts.clear();
+        let pad = self.padding as f32;
         let cw = self.cell_w as f32;
         let ch = self.cell_h as f32;
+        let baseline = self.baseline;
+        let palette = self.palette;
 
         // Single pass over visible cells: coalesce horizontal background runs and
         // batch glyph and decoration vertices into flat client arrays.
         for (y, row) in grid.cells.iter().enumerate() {
-            let py = y as f32 * ch;
+            let py = pad + y as f32 * ch;
             let mut bg_run: Option<(f32, f32, [u8; 4])> = None;
             for (x, cell) in row.iter().enumerate() {
-                let px = x as f32 * cw;
+                let px = pad + x as f32 * cw;
                 if cell.style.inverse || cell.style.bg != crate::grid::Color::Default {
-                    let (r, g, b) = cell.style.colors().1;
+                    let (r, g, b) = palette.style_colors(cell.style).1;
                     let rgba = [r, g, b, 255];
                     match &mut bg_run {
                         Some((_, end_x, color)) if *color == rgba => *end_x = px + cw,
@@ -917,7 +1191,7 @@ impl Renderer {
                     continue;
                 }
 
-                let (fg_r, fg_g, fg_b) = cell.style.colors().0;
+                let (fg_r, fg_g, fg_b) = palette.style_colors(cell.style).0;
                 let fg_rgba = [fg_r, fg_g, fg_b, 255];
 
                 if has_deco {
@@ -926,7 +1200,7 @@ impl Renderer {
                             if cell.style.hidden || cell.style.ul == crate::grid::Color::Default {
                                 (fg_r, fg_g, fg_b)
                             } else {
-                                crate::grid::rgb(cell.style.ul, true)
+                                palette.resolve(cell.style.ul, true)
                             };
                         push_color_quad(
                             &mut self.deco_verts,
@@ -955,7 +1229,7 @@ impl Renderer {
                     };
                     if let Some(glyph) = g {
                         let gx = px + glyph.left;
-                        let gy = py + 16.0 - glyph.top;
+                        let gy = py + baseline - glyph.top;
                         push_tex_quad(
                             &mut self.glyph_verts,
                             gx,
@@ -1051,7 +1325,7 @@ impl Renderer {
                 for ch_val in cell.text.chars() {
                     if let Some(glyph) = self.glyph(ch_val) {
                         let gx = px + glyph.left;
-                        let gy = py + 16.0 - glyph.top;
+                        let gy = py + baseline - glyph.top;
                         push_tex_quad(
                             &mut self.glyph_verts,
                             gx,
@@ -1109,7 +1383,8 @@ impl Renderer {
             let skip_clear =
                 self.batch.full_front_opaque || (self.batch.full_opaque && !grid.has_text);
             if !skip_clear {
-                glClearColor(16. / 255., 18. / 255., 23. / 255., 1.);
+                let (br, bg, bb) = self.palette.bg;
+                glClearColor(br as f32 / 255., bg as f32 / 255., bb as f32 / 255., 1.);
                 glClear(0x4000);
             }
             self.draw_images(grid, 0);
@@ -1120,17 +1395,18 @@ impl Renderer {
                 self.draw_images(grid, 1);
             }
             if grid.cursor_visible && !self.batch.full_front_opaque {
-                let x = (grid.cursor_x as i32 * self.cell_w) as f32;
-                let y = (grid.cursor_y as i32 * self.cell_h) as f32;
+                let x = (self.padding + grid.cursor_x as i32 * self.cell_w) as f32;
+                let y = (self.padding + grid.cursor_y as i32 * self.cell_h) as f32;
                 let w = self.cell_w as f32;
                 let h = self.cell_h as f32;
+                let (cr, cg, cb) = self.palette.cursor;
                 glBegin(7);
-                glColor4ub(230, 230, 230, 255);
+                glColor4ub(cr, cg, cb, 255);
                 match grid.cursor_shape {
                     3 | 4 => quad(x, y + h - 2., w, 2.),
                     5 | 6 => quad(x, y, 2., h),
                     _ => {
-                        glColor4ub(180, 195, 235, 150);
+                        glColor4ub(cr, cg, cb, 150);
                         quad(x, y, w, h)
                     }
                 }
@@ -1138,14 +1414,15 @@ impl Renderer {
             }
             self.draw_images(grid, 2);
             if self.selection.active() {
+                let (sr, sg, sb) = self.palette.selection;
                 glDisable(0x0de1);
-                glColor4ub(83, 151, 235, 105);
+                glColor4ub(sr, sg, sb, 105);
                 glBegin(7);
                 for y in 0..grid.rows {
                     if let Some(range) = self.selection.range(grid, y) {
                         quad(
-                            range.start as f32 * self.cell_w as f32,
-                            y as f32 * self.cell_h as f32,
+                            (self.padding + range.start as i32 * self.cell_w) as f32,
+                            (self.padding + y as i32 * self.cell_h) as f32,
                             range.len() as f32 * self.cell_w as f32,
                             self.cell_h as f32,
                         );
@@ -1465,14 +1742,16 @@ fn pane_pixels() {
         }
         rgba
     };
-    for x in 5..36 {
-        assert_eq!(pixel(x, 10), [220, 220, 220, 255])
+    let cw = r.cell_w;
+    let ch = r.cell_h;
+    for x in (cw / 2)..=(3 * cw + cw / 2) {
+        assert_eq!(pixel(x, ch / 2), [220, 220, 220, 255])
     }
-    for y in 10..51 {
-        assert_eq!(pixel(5, y), [220, 220, 220, 255])
+    for y in (ch / 2)..=(2 * ch + ch / 2) {
+        assert_eq!(pixel(cw / 2, y), [220, 220, 220, 255])
     }
-    assert_eq!(pixel(12, 65), [220, 220, 220, 255]);
-    assert_eq!(pixel(40, 65), [36, 114, 200, 255]);
+    assert_eq!(pixel(cw + 2, 3 * ch + 5), [220, 220, 220, 255]);
+    assert_eq!(pixel(4 * cw, 3 * ch + 5), [36, 114, 200, 255]);
 }
 
 /// Replay a capture of synchronized output, excluding disk and PTY wait time.
@@ -1594,6 +1873,7 @@ fn crop_and_placeholder_pixels() {
     }
     let mut r = Renderer::new().unwrap();
     let mut t = crate::terminal::Terminal::new(96, 30, 0);
+    t.set_cell_size(r.cell_w as usize, r.cell_h as usize);
     let read_cell = |r: &Renderer, col: i32, row: i32| {
         let mut pixel = [0u8; 4];
         let x = col * r.cell_w + r.cell_w / 2;
@@ -1735,6 +2015,7 @@ fn sdl_key_text_dedup_unit() {
             &ev,
             true,
             false,
+            false,
             &mut out
         ));
     }
@@ -1748,6 +2029,7 @@ fn sdl_key_text_dedup_unit() {
                 &mut suppress,
                 &ev,
                 true,
+                false,
                 false,
                 &mut out
             ));
@@ -1775,9 +2057,10 @@ fn sdl_key_text_dedup_unit() {
         &key_ev(b'p' as i32, 0x101, 0),
         false,
         true,
+        false,
         &mut ext,
     );
-    Renderer::decode_key_or_text(&mut suppress, &text_ev(b"P"), false, true, &mut ext);
+    Renderer::decode_key_or_text(&mut suppress, &text_ev(b"P"), false, true, false, &mut ext);
     let ext_inputs: Vec<Vec<u8>> = ext
         .into_iter()
         .filter_map(|e| match e {

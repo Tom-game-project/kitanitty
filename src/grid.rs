@@ -86,6 +86,8 @@ pub struct Grid {
     pub grid_id: u64,
     pub cols: usize,
     pub rows: usize,
+    pub cell_w: usize,
+    pub cell_h: usize,
     pub cells: VecDeque<Vec<Cell>>,
     pub cursor_x: usize,
     pub cursor_y: usize,
@@ -103,6 +105,7 @@ pub struct Grid {
     pub has_text: bool,
     pub scrollback: VecDeque<Vec<Cell>>,
     pub scrollback_limit: usize,
+    pub scroll_offset: usize,
     pub scroll_top: usize,
     pub scroll_bottom: usize,
     pub wrap_pending: bool,
@@ -112,67 +115,130 @@ impl Grid {
         static NEXT_GRID_ID: AtomicU64 = AtomicU64::new(1);
         NEXT_GRID_ID.fetch_add(1, Ordering::Relaxed)
     }
-    pub fn visible_snapshot_into(&self, dst: &mut Self) {
-        dst.images.clear();
-        dst.images.extend_from_slice(&self.images);
-        self.kitty.resolve_virtual(&self.cells, &mut dst.images);
-        if dst.cols != self.cols || dst.rows != self.rows {
-            dst.cells = self.cells.clone();
-            dst.cols = self.cols;
-            dst.rows = self.rows;
-            dst.dirty = vec![true; self.rows];
-            dst.grid_id = self.grid_id;
-            dst.cell_version = self.cell_version;
-        } else if dst.grid_id != self.grid_id || dst.cell_version != self.cell_version {
-            for y in 0..self.rows {
-                dst.cells[y].clone_from(&self.cells[y]);
-            }
-            dst.dirty.clone_from(&self.dirty);
-            dst.grid_id = self.grid_id;
-            dst.cell_version = self.cell_version;
+    pub fn set_cell_size(&mut self, cell_w: usize, cell_h: usize) {
+        self.cell_w = cell_w.max(1);
+        self.cell_h = cell_h.max(1);
+    }
+    pub fn scroll_view(&mut self, delta: isize) -> bool {
+        let max_off = self.scrollback.len();
+        let next = if delta >= 0 {
+            self.scroll_offset
+                .saturating_add(delta as usize)
+                .min(max_off)
+        } else {
+            self.scroll_offset.saturating_sub(delta.unsigned_abs())
+        };
+        let changed = next != self.scroll_offset;
+        self.scroll_offset = next;
+        changed
+    }
+    pub fn reset_scroll_view(&mut self) -> bool {
+        let changed = self.scroll_offset != 0;
+        self.scroll_offset = 0;
+        changed
+    }
+    fn copy_row_resized(src: &[Cell], dst: &mut Vec<Cell>, cols: usize) {
+        if src.len() == cols {
+            dst.clone_from_slice(src);
+            return;
         }
-        dst.has_text = self.has_text;
-        dst.cursor_x = self.cursor_x;
-        dst.cursor_y = self.cursor_y;
+        dst.clear();
+        let take = src.len().min(cols);
+        dst.extend_from_slice(&src[..take]);
+        if take < cols {
+            dst.resize(cols, Cell::default());
+        } else if cols > 0 && dst[cols - 1].width == 2 {
+            dst[cols - 1] = Cell::default();
+        }
+    }
+    pub fn visible_snapshot_into(&self, dst: &mut Self) {
+        let off = self.scroll_offset.min(self.scrollback.len());
+        dst.cell_w = self.cell_w;
+        dst.cell_h = self.cell_h;
+        dst.images.clear();
+        if off == 0 {
+            dst.images.extend_from_slice(&self.images);
+            self.kitty
+                .resolve_virtual(&self.cells, self.cell_w, self.cell_h, &mut dst.images);
+            if dst.cols != self.cols || dst.rows != self.rows {
+                dst.cells = self.cells.clone();
+                dst.cols = self.cols;
+                dst.rows = self.rows;
+                dst.dirty = vec![true; self.rows];
+                dst.grid_id = self.grid_id;
+                dst.cell_version = self.cell_version;
+            } else if dst.grid_id != self.grid_id
+                || dst.cell_version != self.cell_version
+                || dst.scroll_offset != 0
+            {
+                for y in 0..self.rows {
+                    dst.cells[y].clone_from(&self.cells[y]);
+                }
+                dst.dirty.clone_from(&self.dirty);
+                dst.grid_id = self.grid_id;
+                dst.cell_version = self.cell_version;
+            }
+            dst.has_text = self.has_text;
+            dst.cursor_x = self.cursor_x;
+            dst.cursor_y = self.cursor_y;
+            dst.cursor_visible = self.cursor_visible;
+        } else {
+            if dst.cols != self.cols || dst.rows != self.rows {
+                dst.cells = VecDeque::from(vec![vec![Cell::default(); self.cols]; self.rows]);
+                dst.cols = self.cols;
+                dst.rows = self.rows;
+                dst.dirty = vec![true; self.rows];
+            } else {
+                dst.dirty.fill(true);
+            }
+            let sb_start = self.scrollback.len() - off;
+            for y in 0..self.rows {
+                if y < off {
+                    Self::copy_row_resized(
+                        &self.scrollback[sb_start + y],
+                        &mut dst.cells[y],
+                        self.cols,
+                    );
+                } else {
+                    dst.cells[y].clone_from(&self.cells[y - off]);
+                }
+            }
+            for p in &self.images {
+                let mut shifted = p.clone();
+                shifted.y += off as i32;
+                if shifted.y < self.rows as i32 {
+                    dst.images.push(shifted);
+                }
+            }
+            self.kitty
+                .resolve_virtual(&dst.cells, self.cell_w, self.cell_h, &mut dst.images);
+            dst.grid_id = self.grid_id;
+            dst.cell_version = self.cell_version;
+            dst.has_text = true;
+            dst.cursor_x = self.cursor_x;
+            if self.cursor_y + off < self.rows {
+                dst.cursor_y = self.cursor_y + off;
+                dst.cursor_visible = self.cursor_visible;
+            } else {
+                dst.cursor_y = self.rows - 1;
+                dst.cursor_visible = false;
+            }
+        }
+        dst.scroll_offset = off;
         dst.erase_bg = self.erase_bg;
         dst.keyboard_flags = self.keyboard_flags;
         dst.cursor_shape = self.cursor_shape;
         dst.autowrap = self.autowrap;
         dst.origin = self.origin;
-        dst.cursor_visible = self.cursor_visible;
         dst.scroll_top = self.scroll_top;
         dst.scroll_bottom = self.scroll_bottom;
         dst.wrap_pending = self.wrap_pending;
     }
     #[cfg(test)]
     pub fn visible_snapshot(&self) -> Self {
-        let mut images = self.images.clone();
-        self.kitty.resolve_virtual(&self.cells, &mut images);
-        Self {
-            grid_id: self.grid_id,
-            cols: self.cols,
-            rows: self.rows,
-            cells: self.cells.clone(),
-            cursor_x: self.cursor_x,
-            cursor_y: self.cursor_y,
-            kitty: Default::default(),
-            images,
-            erase_bg: self.erase_bg,
-            keyboard_flags: self.keyboard_flags,
-            keyboard_stack: Default::default(),
-            cursor_shape: self.cursor_shape,
-            autowrap: self.autowrap,
-            origin: self.origin,
-            cursor_visible: self.cursor_visible,
-            dirty: self.dirty.clone(),
-            cell_version: self.cell_version,
-            has_text: self.has_text,
-            scrollback: VecDeque::new(),
-            scrollback_limit: 0,
-            scroll_top: self.scroll_top,
-            scroll_bottom: self.scroll_bottom,
-            wrap_pending: self.wrap_pending,
-        }
+        let mut snap = Self::new(self.cols, self.rows, 0);
+        self.visible_snapshot_into(&mut snap);
+        snap
     }
     pub fn new(cols: usize, rows: usize, scrollback_limit: usize) -> Self {
         let cols = cols.max(1);
@@ -181,6 +247,8 @@ impl Grid {
             grid_id: Self::next_id(),
             cols,
             rows,
+            cell_w: crate::graphics::CW,
+            cell_h: crate::graphics::CH,
             cells: VecDeque::from(vec![vec![Cell::default(); cols]; rows]),
             cursor_x: 0,
             cursor_y: 0,
@@ -198,6 +266,7 @@ impl Grid {
             has_text: false,
             scrollback: VecDeque::new(),
             scrollback_limit,
+            scroll_offset: 0,
             scroll_top: 0,
             scroll_bottom: rows - 1,
             wrap_pending: false,
@@ -217,6 +286,7 @@ impl Grid {
         self.rows = rows;
         self.cursor_x = self.cursor_x.min(cols - 1);
         self.cursor_y = self.cursor_y.min(rows - 1);
+        self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
         self.dirty = vec![true; rows];
@@ -234,6 +304,7 @@ impl Grid {
             row.fill(Cell::default());
         }
         self.has_text = false;
+        self.scroll_offset = 0;
         self.mark_all();
         self.cursor_x = 0;
         self.cursor_y = 0;
@@ -248,7 +319,8 @@ impl Grid {
         }
         let full_screen = self.scroll_top == 0 && self.scroll_bottom == self.rows - 1;
         let bg = self.erase_bg;
-        for _ in 0..count.min(self.scroll_bottom - self.scroll_top + 1) {
+        let lines = count.min(self.scroll_bottom - self.scroll_top + 1);
+        for _ in 0..lines {
             let removed = if full_screen {
                 self.cells.pop_front().unwrap()
             } else {
@@ -276,6 +348,9 @@ impl Grid {
             } else {
                 self.cells.insert(self.scroll_bottom, blank);
             }
+        }
+        if full_screen && self.scrollback_limit > 0 && self.scroll_offset > 0 {
+            self.scroll_offset = (self.scroll_offset + lines).min(self.scrollback.len());
         }
         self.dirty[self.scroll_top..=self.scroll_bottom].fill(true);
         self.has_text |= self.erase_bg != Color::Default;
@@ -492,7 +567,10 @@ impl Grid {
     }
     pub fn erase_display(&mut self, mode: usize) {
         match mode {
-            3 => self.scrollback.clear(),
+            3 => {
+                self.scrollback.clear();
+                self.scroll_offset = 0;
+            }
             2 => {
                 self.images.clear();
                 for row in &mut self.cells {
@@ -519,62 +597,10 @@ impl Grid {
     }
 }
 
-pub fn rgb(color: Color, foreground: bool) -> (u8, u8, u8) {
-    match color {
-        Color::Default => {
-            if foreground {
-                (220, 220, 220)
-            } else {
-                (16, 18, 23)
-            }
-        }
-        Color::Rgb(r, g, b) => (r, g, b),
-        Color::Indexed(n) => {
-            const BASIC: [(u8, u8, u8); 16] = [
-                (0, 0, 0),
-                (205, 49, 49),
-                (13, 188, 121),
-                (229, 229, 16),
-                (36, 114, 200),
-                (188, 63, 188),
-                (17, 168, 205),
-                (229, 229, 229),
-                (102, 102, 102),
-                (241, 76, 76),
-                (35, 209, 139),
-                (245, 245, 67),
-                (59, 142, 234),
-                (214, 112, 214),
-                (41, 184, 219),
-                (255, 255, 255),
-            ];
-            if n < 16 {
-                BASIC[n as usize]
-            } else if n < 232 {
-                let k = n - 16;
-                let v = |c: u8| if c == 0 { 0 } else { 55 + 40 * c };
-                (v(k / 36), v(k / 6 % 6), v(k % 6))
-            } else {
-                let v = 8 + 10 * (n - 232);
-                (v, v, v)
-            }
-        }
-    }
-}
 impl Style {
+    #[cfg(test)]
     pub fn colors(self) -> ((u8, u8, u8), (u8, u8, u8)) {
-        let mut fg = rgb(self.fg, true);
-        let mut bg = rgb(self.bg, false);
-        if self.inverse {
-            std::mem::swap(&mut fg, &mut bg)
-        }
-        if self.dim {
-            fg = (fg.0 / 2, fg.1 / 2, fg.2 / 2)
-        }
-        if self.hidden {
-            fg = bg
-        }
-        (fg, bg)
+        crate::config::Palette::DEFAULT.style_colors(self)
     }
 }
 #[cfg(test)]
@@ -638,6 +664,45 @@ mod tests {
         g.delete_chars(1);
         assert_eq!(g.cells[0][1].text.as_str(), "b");
     }
+    #[test]
+    fn scrollback_view_and_anchor() {
+        let mut g = Grid::new(4, 2, 10);
+        for ch in ['a', 'b', 'c', 'd'] {
+            g.cursor_x = 0;
+            g.cursor_y = 1;
+            g.put(ch, Style::default());
+            g.linefeed();
+        }
+        assert!(g.scrollback.len() >= 3);
+        assert!(g.scroll_view(2));
+        let mut snap = Grid::new(4, 2, 0);
+        g.visible_snapshot_into(&mut snap);
+        assert_eq!(snap.scroll_offset, 2);
+        assert!(!snap.cursor_visible);
+        let top_char = snap.cells[0][0].text.as_str().to_owned();
+        assert_eq!(top_char, "b");
+
+        // Scrolling more output keeps viewport anchored to the same line.
+        g.cursor_x = 0;
+        g.cursor_y = 1;
+        g.put('e', Style::default());
+        g.linefeed();
+        g.visible_snapshot_into(&mut snap);
+        assert_eq!(snap.cells[0][0].text.as_str(), "b");
+
+        // Resizing while scrolled handles narrower width safely.
+        g.resize(2, 2);
+        g.visible_snapshot_into(&mut snap);
+        assert_eq!(snap.cols, 2);
+        assert_eq!(snap.cells[0][0].text.as_str(), "b");
+
+        // Reset returns to live bottom.
+        assert!(g.reset_scroll_view());
+        g.visible_snapshot_into(&mut snap);
+        assert_eq!(snap.scroll_offset, 0);
+        assert!(snap.cursor_visible);
+    }
+
     #[test]
     fn visible_snapshot_into_tracks_grid_id_across_alternate_screen() {
         let mut t = crate::terminal::Terminal::new(6, 2, 0);

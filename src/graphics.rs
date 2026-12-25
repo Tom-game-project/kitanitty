@@ -267,10 +267,11 @@ impl crate::grid::Grid {
         self.images.push(p);
     }
     pub fn shift_images(&mut self, top: usize, bottom: usize, delta: i32) {
+        let cell_h = self.cell_h.max(1);
         self.images.retain_mut(|p| {
             if p.y <= bottom as i32 && (top == 0 || p.y >= top as i32) {
                 p.y += delta;
-                return p.y <= bottom as i32 && p.y + p.h.div_ceil(CH) as i32 > top as i32;
+                return p.y <= bottom as i32 && p.y + p.h.div_ceil(cell_h) as i32 > top as i32;
             }
             true
         });

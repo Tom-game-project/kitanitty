@@ -1,5 +1,11 @@
-use crate::grid::{Color, Grid, Style};
+use crate::{
+    config::{Osc52Mode, Palette},
+    grid::{Color, Grid, Style},
+};
 use arrayvec::ArrayVec;
+use base64::{Engine, engine::general_purpose::STANDARD};
+
+const OSC_LIMIT: usize = 1 << 20;
 
 #[derive(Default)]
 enum State {
@@ -43,10 +49,15 @@ pub struct Terminal {
     pub style: Style,
     pub app_cursor: bool,
     pub bracketed_paste: bool,
+    pub focus_events: bool,
     pub mouse_mode: u16,
     pub mouse_sgr: bool,
     pub synchronized: bool,
     pub removed_image: bool,
+    pub palette: Palette,
+    pub osc52: Osc52Mode,
+    pub pending_title: Option<String>,
+    pub pending_clipboard: Option<String>,
     line_sets: [bool; 2],
     active_set: usize,
     last: Option<char>,
@@ -57,6 +68,9 @@ impl Terminal {
     #[cfg(test)]
     pub fn on_primary(&self) -> bool {
         self.alternate.is_none()
+    }
+    pub fn on_alt(&self) -> bool {
+        self.alternate.is_some()
     }
     pub fn new(cols: usize, rows: usize, scrollback: usize) -> Self {
         Self {
@@ -69,10 +83,15 @@ impl Terminal {
             style: Style::default(),
             app_cursor: false,
             bracketed_paste: false,
+            focus_events: false,
             mouse_mode: 0,
             mouse_sgr: false,
             synchronized: false,
             removed_image: false,
+            palette: Palette::DEFAULT,
+            osc52: Osc52Mode::Write,
+            pending_title: None,
+            pending_clipboard: None,
             line_sets: [false; 2],
             active_set: 0,
             last: None,
@@ -80,11 +99,26 @@ impl Terminal {
             saved_cursor: SavedCursor::default(),
         }
     }
+    pub fn set_cell_size(&mut self, cell_w: usize, cell_h: usize) {
+        self.grid.set_cell_size(cell_w, cell_h);
+        if let Some((alt, _, _)) = &mut self.alternate {
+            alt.set_cell_size(cell_w, cell_h);
+        }
+    }
     pub fn resize(&mut self, cols: usize, rows: usize) {
         self.grid.resize(cols, rows);
         if let Some((alt, _, _)) = &mut self.alternate {
             alt.resize(cols, rows);
         }
+    }
+    pub fn scroll_view(&mut self, delta: isize) -> bool {
+        if self.alternate.is_some() {
+            return false;
+        }
+        self.grid.scroll_view(delta)
+    }
+    pub fn reset_scroll_view(&mut self) -> bool {
+        self.grid.reset_scroll_view()
     }
     #[cfg(test)]
     pub fn feed(&mut self, mut bytes: &[u8], replies: &mut Vec<u8>) {
@@ -153,15 +187,21 @@ impl Terminal {
                     }
                 }
             }
-            // Image payloads contain no escape bytes before ST. Keep one extra
-            // byte on overflow so that truncated strings are never decoded.
-            if matches!(self.state, State::Dcs | State::Apc) {
-                let limit = if matches!(self.state, State::Dcs) {
-                    crate::graphics::LIMIT
-                } else {
-                    65536
+            // Image and OSC payloads contain no terminator bytes before BEL/ESC.
+            // Keep one extra byte on overflow so truncated strings are never decoded.
+            if matches!(self.state, State::Dcs | State::Apc | State::Osc) {
+                let (limit, end) = match self.state {
+                    State::Dcs => (
+                        crate::graphics::LIMIT,
+                        memchr::memchr(0x1b, rest).unwrap_or(rest.len()),
+                    ),
+                    State::Apc => (65536, memchr::memchr(0x1b, rest).unwrap_or(rest.len())),
+                    State::Osc => (
+                        OSC_LIMIT,
+                        memchr::memchr2(0x07, 0x1b, rest).unwrap_or(rest.len()),
+                    ),
+                    _ => unreachable!(),
                 };
-                let end = memchr::memchr(0x1b, rest).unwrap_or(rest.len());
                 let take = end.min((limit + 1).saturating_sub(self.payload.len()));
                 self.payload.extend_from_slice(&rest[..take]);
                 rest = &rest[end..];
@@ -182,7 +222,10 @@ impl Terminal {
             }
             let apc_end = matches!(self.state, State::ApcEsc) && byte == b'\\';
             self.byte(byte, replies);
-            if apc_end && !self.grid.kitty.receiving() {
+            if (apc_end && !self.grid.kitty.receiving())
+                || self.pending_title.is_some()
+                || self.pending_clipboard.is_some()
+            {
                 update = Update::Pending;
             }
             rest = &rest[1..];
@@ -272,7 +315,7 @@ impl Terminal {
                         self.state = State::Csi;
                     }
                     b']' => {
-                        self.params.clear();
+                        self.payload.clear();
                         self.state = State::Osc
                     }
                     b'(' | b')' => self.state = State::Charset((b - b'(') as usize),
@@ -322,16 +365,18 @@ impl Terminal {
             }
             State::Osc => {
                 if b == 7 {
-                    self.osc(replies);
+                    if self.payload.len() <= OSC_LIMIT {
+                        self.osc(replies);
+                    }
                     self.state = State::Ground;
                 } else if b == 0x1b {
                     self.state = State::OscEsc;
-                } else {
-                    let _ = self.params.try_push(b);
+                } else if self.payload.len() <= OSC_LIMIT {
+                    self.payload.push(b);
                 }
             }
             State::OscEsc => {
-                if b == 92 {
+                if b == 92 && self.payload.len() <= OSC_LIMIT {
                     self.osc(replies)
                 }
                 self.state = if b == b'\\' {
@@ -368,22 +413,62 @@ impl Terminal {
             }
         }
     }
-    fn osc(&self, replies: &mut Vec<u8>) {
+    fn osc(&mut self, replies: &mut Vec<u8>) {
         use std::io::Write;
-        let Ok(s) = std::str::from_utf8(&self.params) else {
+        let Ok(s) = std::str::from_utf8(&self.payload) else {
             return;
         };
+        let Some((cmd, rest)) = s.split_once(';') else {
+            return;
+        };
+        match cmd {
+            "0" | "2" => {
+                let title: String = rest
+                    .chars()
+                    .filter(|&c| !c.is_control())
+                    .take(256)
+                    .collect();
+                self.pending_title = Some(title);
+                return;
+            }
+            "52" => {
+                if self.osc52 != Osc52Mode::Write {
+                    return;
+                }
+                let Some((_, data)) = rest.split_once(';') else {
+                    return;
+                };
+                if data == "?" {
+                    return;
+                }
+                let decoded = if data.bytes().any(|b| b.is_ascii_whitespace()) {
+                    let compact: Vec<u8> =
+                        data.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+                    STANDARD.decode(&compact).ok()
+                } else {
+                    STANDARD.decode(data.as_bytes()).ok()
+                };
+                if let Some(bytes) = decoded
+                    && let Ok(text) = String::from_utf8(bytes)
+                {
+                    self.pending_clipboard = Some(text);
+                }
+                return;
+            }
+            _ => {}
+        }
         let Some(key) = s.strip_suffix(";?") else {
             return;
         };
         let color = match key {
-            "10" | "12" => crate::grid::rgb(Color::Default, true),
-            "11" => crate::grid::rgb(Color::Default, false),
+            "10" => self.palette.fg,
+            "11" => self.palette.bg,
+            "12" => self.palette.cursor,
             _ => {
                 let Some(index) = key.strip_prefix("4;").and_then(|n| n.parse().ok()) else {
                     return;
                 };
-                crate::grid::rgb(Color::Indexed(index), true)
+                self.palette.resolve(Color::Indexed(index), true)
             }
         };
         let (r, g, b) = color;
@@ -470,6 +555,13 @@ impl Terminal {
                 let status = match mode {
                     2026 => {
                         if self.synchronized {
+                            1
+                        } else {
+                            2
+                        }
+                    }
+                    1004 => {
+                        if self.focus_events {
                             1
                         } else {
                             2
@@ -661,7 +753,7 @@ impl Terminal {
                 _ => {}
             },
             b't' if n(0, 0) == 16 => replies.extend_from_slice(
-                format!("\x1b[6;{};{}t", crate::graphics::CH, crate::graphics::CW).as_bytes(),
+                format!("\x1b[6;{};{}t", self.grid.cell_h, self.grid.cell_w).as_bytes(),
             ),
             b't' if n(0, 0) == 18 => replies.extend_from_slice(
                 format!("\x1b[8;{};{}t", self.grid.rows, self.grid.cols).as_bytes(),
@@ -669,8 +761,8 @@ impl Terminal {
             b't' if n(0, 0) == 14 => replies.extend_from_slice(
                 format!(
                     "\x1b[4;{};{}t",
-                    self.grid.rows * crate::graphics::CH,
-                    self.grid.cols * crate::graphics::CW
+                    self.grid.rows * self.grid.cell_h,
+                    self.grid.cols * self.grid.cell_w
                 )
                 .as_bytes(),
             ),
@@ -701,6 +793,7 @@ impl Terminal {
                 if enabled && self.alternate.is_none() {
                     let primary = self.cursor();
                     let mut alt = Grid::new(self.grid.cols, self.grid.rows, 0);
+                    alt.set_cell_size(self.grid.cell_w, self.grid.cell_h);
                     std::mem::swap(&mut alt, &mut self.grid);
                     self.grid.erase_bg = self.style.bg;
                     self.alternate = Some((alt, primary, std::mem::take(&mut self.saved_cursor)));
@@ -715,6 +808,7 @@ impl Terminal {
                 }
             }
             1000 | 1002 | 1003 => self.mouse_mode = if enabled { value as u16 } else { 0 },
+            1004 => self.focus_events = enabled,
             1006 => self.mouse_sgr = enabled,
             2004 => self.bracketed_paste = enabled,
             2026 => self.synchronized = enabled,
@@ -982,6 +1076,61 @@ fn continuous_image_stream() {
 }
 
 #[cfg(test)]
+#[test]
+fn osc_title_clipboard_palette_and_focus_mode() {
+    let mut t = Terminal::new(20, 4, 10);
+    t.palette.bg = (1, 2, 3);
+    t.palette.fg = (4, 5, 6);
+    t.palette.cursor = (7, 8, 9);
+    t.palette.ansi[1] = (10, 20, 30);
+
+    let mut replies = Vec::new();
+    t.feed(b"\x1b]2;hello\x07world\x07", &mut replies);
+    assert_eq!(t.pending_title.take().as_deref(), Some("hello"));
+
+    // Control characters are stripped from window titles.
+    t.feed(b"\x1b]0;tab\x09title\x1b\\", &mut replies);
+    assert_eq!(t.pending_title.take().as_deref(), Some("tabtitle"));
+
+    // OSC 52 write decodes base64; read query is ignored.
+    t.feed(b"\x1b]52;c;?\x07", &mut replies);
+    assert!(t.pending_clipboard.is_none());
+    t.feed(b"\x1b]52;c;aGVsbG8=\x1b\\", &mut replies);
+    assert_eq!(t.pending_clipboard.take().as_deref(), Some("hello"));
+
+    t.osc52 = Osc52Mode::Off;
+    t.feed(b"\x1b]52;c;aGVsbG8=\x07", &mut replies);
+    assert!(t.pending_clipboard.is_none());
+
+    // OSC 10/11/12/4;? reflect custom palette.
+    replies.clear();
+    t.feed(
+        b"\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07\x1b]4;1;?\x07",
+        &mut replies,
+    );
+    let rep = String::from_utf8(replies).unwrap();
+    assert!(rep.contains("\x1b]10;rgb:0404/0505/0606\x1b\\"));
+    assert!(rep.contains("\x1b]11;rgb:0101/0202/0303\x1b\\"));
+    assert!(rep.contains("\x1b]12;rgb:0707/0808/0909\x1b\\"));
+    assert!(rep.contains("\x1b]4;1;rgb:0a0a/1414/1e1e\x1b\\"));
+
+    // DECSET 1004 focus events + DECRQM query.
+    let mut focus_rep = Vec::new();
+    t.feed(b"\x1b[?1004h\x1b[?1004$p", &mut focus_rep);
+    assert!(t.focus_events);
+    assert_eq!(focus_rep, b"\x1b[?1004;1$y");
+    focus_rep.clear();
+    t.feed(b"\x1b[?1004l\x1b[?1004$p", &mut focus_rep);
+    assert!(!t.focus_events);
+    assert_eq!(focus_rep, b"\x1b[?1004;2$y");
+
+    // Dynamic cell size reflected in CSI 16t and CSI 14t.
+    t.set_cell_size(12, 24);
+    let mut size_rep = Vec::new();
+    t.feed(b"\x1b[16t\x1b[14t", &mut size_rep);
+    assert_eq!(size_rep, b"\x1b[6;24;12t\x1b[4;96;240t");
+}
+
 #[test]
 fn kitty_keyboard_stack_and_screens() {
     let mut t = Terminal::new(8, 2, 0);

@@ -799,7 +799,8 @@ pub fn draw(grid: &mut Grid, data: &[u8]) -> Option<()> {
         pid: 0,
         z: 0,
     });
-    for _ in 1..h.div_ceil(CH) {
+    let cell_h = grid.cell_h.max(1);
+    for _ in 1..h.div_ceil(cell_h) {
         grid.linefeed()
     }
     Some(())

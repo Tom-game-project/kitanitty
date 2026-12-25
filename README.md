@@ -1,26 +1,60 @@
 # kitanitty
 
-Minimal terminal emulator in Rust. Supports Sixel, Kitty direct image transfers (including source cropping and Unicode placeholders), Kitty keyboard protocol (flag 1), and system clipboard text. Configuration and font zoom are pending.
+Minimal terminal emulator in Rust. Supports Sixel, Kitty direct image transfers (including source cropping and Unicode placeholders), Kitty keyboard protocol (flag 1), scrollback viewing, OSC 0/2/52, focus events, HiDPI scaling, and a zero-dependency Ghostty-style configuration file.
 
-## Copy and paste
+## Copy, paste and scrollback
 
-Drag with the left mouse button to select visible terminal text. Hold Shift while dragging when an application captures the mouse. Copy preserves explicit line breaks and joins automatically wrapped lines.
+Drag with the left mouse button to select visible terminal text (double-click for word selection, triple-click for line selection). Hold Shift while dragging when an application captures the mouse. Copy preserves explicit line breaks and joins automatically wrapped lines. Scroll through primary-screen scrollback with the mouse wheel or `Shift+PageUp` / `Shift+PageDown`.
 
 | Action | Linux | macOS |
 |---|---|---|
 | Copy selection | Ctrl+Shift+C | Command+C |
 | Paste clipboard | Ctrl+Shift+V | Command+V |
+| Scroll history | Mouse wheel / Shift+PageUp/Down | Mouse wheel / Shift+PageUp/Down |
 
-Ctrl+C still goes to the terminal application. Paste uses bracketed paste when enabled by the application. In normal mode each pasted line break acts like Enter.
+Ctrl+C still goes to the terminal application. Paste uses bracketed paste when enabled by the application. In normal mode each pasted line break acts like Enter. Applications can also write to the system clipboard via OSC 52 (write-only by default; configurable with `osc52 = off`).
+
+## Configuration and CLI
+
+Configuration is optional and uses a flat Ghostty-style `key = value` format (`#` starts a comment). Resolution order: CLI flags > environment variables (`KITANITTY_FONT`, `KITANITTY_CONFIG`) > `$XDG_CONFIG_HOME/kitanitty/config` (fallback `~/.config/kitanitty/config`) > built-in defaults.
+
+```ini
+# ~/.config/kitanitty/config
+font = /usr/share/fonts/noto/NotoSansMono-Regular.ttf
+font-fallback = /usr/share/fonts/OTF/ipag.ttf
+font-size = 16
+
+window-width = 960
+window-height = 600
+window-padding = 0
+scrollback = 5000
+osc52 = write
+vsync = false
+
+background = #101217
+foreground = #dcdcdc
+cursor-color = #b4c3eb
+selection-background = #5397eb
+palette = 0=#000000
+palette = 1=#cd3131
+```
+
+Supported CLI options:
+
+```sh
+kitanitty [--config PATH] [-e COMMAND [ARGS...]] [-- COMMAND [ARGS...]]
+kitanitty --help | --version
+```
 
 ## Architecture
 
-- `src/pty.rs`: POSIX PTY creation, shell launch, resize, and SIGWINCH.
-- `src/terminal.rs`: byte oriented VT/ANSI state machine. Terminal state is owned by the I/O thread.
-- `src/grid.rs`: fixed size visible cell rows, bounded `VecDeque` scrollback, alternate screen storage, and per row dirty flags.
+- `src/config.rs`: zero-dependency `key = value` config parser, CLI flags, and color palette.
+- `src/pty.rs`: POSIX PTY creation, shell/command launch, resize, and SIGWINCH.
+- `src/terminal.rs`: byte oriented VT/ANSI state machine (including OSC 0/2/4/10/11/12/52 and focus mode 1004). Terminal state is owned by the I/O thread.
+- `src/grid.rs`: fixed size visible cell rows, bounded `VecDeque` scrollback with anchored scrollback view, alternate screen storage, and per row dirty flags.
 - `src/keys.rs`: SDL keycode encoding for xterm modifiers and Kitty keyboard protocol flag 1.
-- `src/render.rs`: SDL2 window, OpenGL drawing, and a FreeType glyph atlas. Textures are cached while visible.
-- `src/main.rs`: window events, PTY input, and a bounded channel for rendered snapshots.
+- `src/render.rs`: SDL2 window, HiDPI-aware OpenGL drawing, FreeType glyph atlas with dynamic cell metrics, and IME cursor rect updates.
+- `src/main.rs`: event-driven window loop, wake pipe + SDL wake events for zero-polling idle, PTY input, and a bounded channel for rendered snapshots.
 
 The I/O thread parses PTY output. The window thread owns the OpenGL context. Synchronized output mode 2026 delays frame publication until the mode is disabled. The channel is bounded to keep the producer from creating an unbounded queue.
 

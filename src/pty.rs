@@ -5,14 +5,51 @@ pub struct Pty {
     pub child: libc::pid_t,
 }
 impl Pty {
+    #[cfg(test)]
     pub fn spawn(cols: u16, rows: u16) -> io::Result<Self> {
+        Self::spawn_with(
+            cols,
+            rows,
+            crate::graphics::CW as u16,
+            crate::graphics::CH as u16,
+            None,
+            &[],
+            "xterm-256color",
+        )
+    }
+    pub fn spawn_with(
+        cols: u16,
+        rows: u16,
+        cell_w: u16,
+        cell_h: u16,
+        shell_override: Option<&str>,
+        command: &[String],
+        term_name: &str,
+    ) -> io::Result<Self> {
         let mut master = -1;
         let size = libc::winsize {
             ws_row: rows,
             ws_col: cols,
-            ws_xpixel: cols.saturating_mul(crate::graphics::CW as u16),
-            ws_ypixel: rows.saturating_mul(crate::graphics::CH as u16),
+            ws_xpixel: cols.saturating_mul(cell_w.max(1)),
+            ws_ypixel: rows.saturating_mul(cell_h.max(1)),
         };
+        // Prepare CStrings before fork so the child does zero heap allocation.
+        let term_c =
+            CString::new(term_name).unwrap_or_else(|_| CString::new("xterm-256color").unwrap());
+        let exec_args: Vec<CString> = if !command.is_empty() {
+            command
+                .iter()
+                .map(|arg| CString::new(arg.as_str()).unwrap_or_else(|_| CString::new("").unwrap()))
+                .collect()
+        } else {
+            let shell = shell_override
+                .map(str::to_owned)
+                .or_else(|| std::env::var("SHELL").ok().filter(|v| !v.is_empty()))
+                .unwrap_or_else(|| "/bin/sh".into());
+            vec![CString::new(shell).unwrap_or_else(|_| CString::new("/bin/sh").unwrap())]
+        };
+        let mut argv: Vec<*const libc::c_char> = exec_args.iter().map(|s| s.as_ptr()).collect();
+        argv.push(std::ptr::null());
         // SAFETY: forkpty initializes master and creates a child process with a controlling PTY.
         let child =
             unsafe { libc::forkpty(&mut master, std::ptr::null_mut(), std::ptr::null(), &size) };
@@ -20,10 +57,7 @@ impl Pty {
             return Err(io::Error::last_os_error());
         }
         if child == 0 {
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-            let shell = CString::new(shell).unwrap_or_else(|_| CString::new("/bin/sh").unwrap());
             let term = c"TERM";
-            let term_value = c"xterm-256color";
             let color = c"COLORTERM";
             let color_value = c"truecolor";
             // SAFETY: this branch is the freshly forked child; exec replaces it or _exit ends it.
@@ -39,24 +73,20 @@ impl Pty {
                 ] {
                     libc::unsetenv(var.as_ptr());
                 }
-                libc::setenv(term.as_ptr(), term_value.as_ptr(), 1);
+                libc::setenv(term.as_ptr(), term_c.as_ptr(), 1);
                 libc::setenv(color.as_ptr(), color_value.as_ptr(), 1);
-                libc::execl(
-                    shell.as_ptr(),
-                    shell.as_ptr(),
-                    std::ptr::null::<libc::c_char>(),
-                );
+                libc::execvp(argv[0], argv.as_ptr());
                 libc::_exit(127);
             }
         }
         Ok(Self { master, child })
     }
-    pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
+    pub fn resize(&self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) -> io::Result<()> {
         let size = libc::winsize {
             ws_row: rows,
             ws_col: cols,
-            ws_xpixel: cols.saturating_mul(crate::graphics::CW as u16),
-            ws_ypixel: rows.saturating_mul(crate::graphics::CH as u16),
+            ws_xpixel: cols.saturating_mul(cell_w.max(1)),
+            ws_ypixel: rows.saturating_mul(cell_h.max(1)),
         };
         // SAFETY: master is an open PTY file descriptor and size is initialized.
         if unsafe { libc::ioctl(self.master, libc::TIOCSWINSZ, &size) } < 0 {
