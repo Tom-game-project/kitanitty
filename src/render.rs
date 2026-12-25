@@ -66,6 +66,9 @@ unsafe extern "C" {
     fn glViewport(x: c_int, y: c_int, w: c_int, h: c_int);
     fn glMatrixMode(mode: u32);
     fn glLoadIdentity();
+    fn glPushMatrix();
+    fn glPopMatrix();
+    fn glScalef(x: f32, y: f32, z: f32);
     fn glOrtho(l: f64, r: f64, b: f64, t: f64, n: f64, f: f64);
     fn glClearColor(r: f32, g: f32, b: f32, a: f32);
     fn glClear(mask: u32);
@@ -193,10 +196,11 @@ unsafe extern "C" {
 
 #[derive(Clone, Copy)]
 struct Glyph {
-    u0: f32,
-    v0: f32,
-    u1: f32,
-    v1: f32,
+    // Atlas position in texels.
+    u0: i16,
+    v0: i16,
+    u1: i16,
+    v1: i16,
     w: f32,
     h: f32,
     left: f32,
@@ -212,11 +216,54 @@ struct ColorVert {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct TexVert {
-    x: f32,
-    y: f32,
-    u: f32,
-    v: f32,
+    // Pixels times SUBPIXEL, and texels: 12 instead of 20 bytes to build and upload.
+    x: i16,
+    y: i16,
+    u: i16,
+    v: i16,
     rgba: [u8; 4],
+}
+/// Glyph positions are quarter pixels, which keeps italics smooth and reaches 8191 pixels.
+const SUBPIXEL: f32 = 4.;
+/// Text geometry of a frame, row after row.
+#[derive(Default)]
+struct Geometry {
+    bg: Vec<ColorVert>,
+    glyphs: Vec<TexVert>,
+    deco: Vec<ColorVert>,
+}
+impl Geometry {
+    fn lens(&self) -> [usize; 3] {
+        [self.bg.len(), self.glyphs.len(), self.deco.len()]
+    }
+    fn truncate(&mut self, to: [usize; 3]) {
+        self.bg.truncate(to[0]);
+        self.glyphs.truncate(to[1]);
+        self.deco.truncate(to[2]);
+    }
+    /// Append `from[start..end]`, moved down by `shift` pixels.
+    fn copy(&mut self, from: &Self, start: [usize; 3], end: [usize; 3], shift: f32) {
+        let [bg, glyphs, deco] = self.lens();
+        self.bg.extend_from_slice(&from.bg[start[0]..end[0]]);
+        self.glyphs
+            .extend_from_slice(&from.glyphs[start[1]..end[1]]);
+        self.deco.extend_from_slice(&from.deco[start[2]..end[2]]);
+        if shift != 0. {
+            self.bg[bg..].iter_mut().for_each(|v| v.y += shift);
+            let quarters = (shift * SUBPIXEL) as i16;
+            self.glyphs[glyphs..]
+                .iter_mut()
+                .for_each(|v| v.y += quarters);
+            self.deco[deco..].iter_mut().for_each(|v| v.y += shift);
+        }
+    }
+}
+/// Where a row's vertices are in the `Geometry` of the last frame.
+#[derive(Clone, Copy)]
+struct RowSpan {
+    stamp: u64,
+    start: [usize; 3],
+    end: [usize; 3],
 }
 fn clipboard_key(key: i32, mods: u16) -> Option<Event> {
     let shift = mods & 3 != 0;
@@ -308,6 +355,7 @@ impl ImageBatch {
                 || x + p.w as i32 <= 0
                 || y + p.h as i32 <= 0
                 || self.covered.contains(&rect)
+                || p.image.failed()
             {
                 return false;
             }
@@ -321,7 +369,7 @@ impl ImageBatch {
             self.layer_mask |= 1 << plane;
             // A newer opaque tile hides an older tile with the same bounds.
             // Keep both placements so deletion can reveal the older one.
-            if p.image.opaque {
+            if p.image.is_opaque() {
                 self.covered.insert(rect);
                 if x <= 0 && x + p.w as i32 >= width {
                     let span = (y.max(0), (y + p.h as i32).min(height));
@@ -374,11 +422,19 @@ pub struct Renderer {
     fallbacks: Vec<*mut FtFace>,
     images: HashMap<u64, Texture>,
     batch: ImageBatch,
-    bg_verts: Vec<ColorVert>,
-    glyph_verts: Vec<TexVert>,
-    deco_verts: Vec<ColorVert>,
+    // Rows drawn last, and their vertices. Both are reused until a row's stamp changes.
+    rows: Vec<RowSpan>,
+    geometry: Geometry,
+    // Previous contents while a frame is assembled.
+    old_rows: Vec<RowSpan>,
+    old_geometry: Geometry,
+    #[cfg(test)]
+    rebuilt_rows: usize,
+    #[cfg(test)]
+    glyph_loads: usize,
+    atlas_full: bool,
     texture: u32,
-    glyphs: HashMap<char, Glyph>,
+    glyphs: HashMap<char, Option<Glyph>>,
     ascii_glyphs: [Option<Glyph>; 128],
     ascii_loaded: [bool; 128],
     atlas_x: i32,
@@ -552,9 +608,15 @@ impl Renderer {
                 fallbacks,
                 images: HashMap::new(),
                 batch: ImageBatch::default(),
-                bg_verts: Vec::with_capacity(4096),
-                glyph_verts: Vec::with_capacity(16384),
-                deco_verts: Vec::with_capacity(2048),
+                rows: Vec::new(),
+                geometry: Geometry::default(),
+                old_rows: Vec::new(),
+                old_geometry: Geometry::default(),
+                #[cfg(test)]
+                rebuilt_rows: 0,
+                #[cfg(test)]
+                glyph_loads: 0,
+                atlas_full: false,
                 texture,
                 glyphs: HashMap::new(),
                 ascii_glyphs: [None; 128],
@@ -615,6 +677,11 @@ impl Renderer {
             self.baseline = baseline;
             self.padding = (self.padding_logical as f32 * self.scale_x).round() as i32;
         }
+        self.reset_glyphs();
+    }
+    fn reset_glyphs(&mut self) {
+        self.rows.clear();
+        self.atlas_full = false;
         self.glyphs.clear();
         self.ascii_glyphs = [None; 128];
         self.ascii_loaded = [false; 128];
@@ -874,15 +941,18 @@ impl Renderer {
             return g;
         }
         if let Some(g) = self.glyphs.get(&ch) {
-            return Some(*g);
+            return *g;
         }
+        // Remember blank glyphs as well: loading U+3000 for every cell and frame is slow.
         let g = self.load_glyph(ch);
-        if let Some(glyph) = g {
-            self.glyphs.insert(ch, glyph);
-        }
+        self.glyphs.insert(ch, g);
         g
     }
     fn load_glyph(&mut self, ch: char) -> Option<Glyph> {
+        #[cfg(test)]
+        {
+            self.glyph_loads += 1;
+        }
         // SAFETY: face is valid, and FreeType owns bitmap data until the next glyph load.
         unsafe {
             let face = std::iter::once(self.face)
@@ -911,6 +981,7 @@ impl Renderer {
                 self.atlas_row_h = 0;
             }
             if self.atlas_y + h + 1 >= ATLAS_SIZE {
+                self.atlas_full = true;
                 return None;
             }
             let mut pixels = vec![0u8; (w * h) as usize];
@@ -936,12 +1007,11 @@ impl Renderer {
                 pixels.as_ptr().cast(),
             );
             glPixelStorei(0x0cf5, 4);
-            let inv_atlas = 1.0 / ATLAS_SIZE as f32;
             let glyph = Glyph {
-                u0: self.atlas_x as f32 * inv_atlas,
-                v0: self.atlas_y as f32 * inv_atlas,
-                u1: (self.atlas_x + w) as f32 * inv_atlas,
-                v1: (self.atlas_y + h) as f32 * inv_atlas,
+                u0: self.atlas_x as i16,
+                v0: self.atlas_y as i16,
+                u1: (self.atlas_x + w) as i16,
+                v1: (self.atlas_y + h) as i16,
                 w: w as f32,
                 h: h as f32,
                 left: slot.bitmap_left as f32,
@@ -980,21 +1050,16 @@ impl Renderer {
         let size = (im.w, im.h);
         // SAFETY: caller owns the current GL context and raw_pixels matches im dimensions.
         unsafe {
-            let (format, pixels, unpack_align) = if im.rgb && im.w * im.h > 1024 * 1024 {
-                (0x1907, raw_pixels.as_ptr().cast(), 1)
-            } else if im.rgb {
-                let px_count = im.w * im.h;
-                upload.resize(px_count, [0, 0, 0, 255]);
-                for (dst, &[r, g, b]) in upload.iter_mut().zip(raw_pixels.as_chunks::<3>().0) {
-                    *dst = [r, g, b, 255];
-                }
-                (0x1908, upload.as_ptr().cast(), 4)
+            // Packed RGB makes the driver convert on this thread, several times slower than
+            // RGBA. Decoders already expand anything large.
+            let format = 0x1908;
+            let pixels = if im.rgb {
+                upload.resize(im.w * im.h, [0; 4]);
+                crate::graphics::expand_rgb(raw_pixels, upload.as_flattened_mut());
+                upload.as_ptr().cast()
             } else {
-                (0x1908, raw_pixels.as_ptr().cast(), 4)
+                raw_pixels.as_ptr().cast()
             };
-            if unpack_align != 4 {
-                glPixelStorei(0x0cf5, unpack_align);
-            }
             let tex = if let Some(i) = retired.iter().rposition(|t| t.size == size) {
                 let tex = retired.swap_remove(i);
                 glBindTexture(0x0de1, tex.name);
@@ -1030,9 +1095,6 @@ impl Renderer {
                 );
                 Texture { name, size }
             };
-            if unpack_align != 4 {
-                glPixelStorei(0x0cf5, 4);
-            }
             let name = tex.name;
             images.insert(im.key, tex);
             Some(name)
@@ -1086,12 +1148,12 @@ impl Renderer {
                         continue;
                     }
                     let im = &p.image;
-                    let needs_blend = !im.opaque;
+                    let needs_blend = !im.is_opaque();
                     if blending != needs_blend {
-                        if im.opaque {
-                            glDisable(0x0be2)
-                        } else {
+                        if needs_blend {
                             glEnable(0x0be2)
+                        } else {
+                            glDisable(0x0be2)
                         }
                         blending = needs_blend;
                     }
@@ -1141,232 +1203,259 @@ impl Renderer {
         // SAFETY: this renderer owns the SDL window and current GL context.
         unsafe { SDL_GL_SwapWindow(self.window) }
     }
-    fn draw_text(&mut self, grid: &Grid) {
-        self.bg_verts.clear();
-        self.glyph_verts.clear();
-        self.deco_verts.clear();
+    /// Bring the geometry in line with the grid. Rows that changed are built straight into their
+    /// final place; rows that stayed or scrolled are copied from the previous frame.
+    fn update_rows(&mut self, grid: &Grid) {
+        let same = |(a, b): &(&RowSpan, &crate::grid::Row)| a.stamp == b.stamp;
+        let first = self.rows.iter().zip(&grid.cells).take_while(same).count();
+        if first == grid.rows && self.rows.len() == first {
+            return;
+        }
+        self.old_rows.clear();
+        self.old_rows.extend_from_slice(&self.rows);
+        self.rows.truncate(first);
+        // Rows move together when a region scrolls: find the distance once.
+        let moved = (first..grid.rows).find_map(|y| {
+            let stamp = grid.cells[y].stamp;
+            let mut old = self.old_rows[first..].iter();
+            let from = old.position(|r| r.stamp == stamp)?;
+            (from + first != y).then_some(from as isize + first as isize - y as isize)
+        });
+        let stayed = self
+            .old_rows
+            .iter()
+            .zip(&grid.cells)
+            .skip(first)
+            .any(|p| same(&p));
+        let mut out = std::mem::take(&mut self.geometry);
+        let mut old = std::mem::take(&mut self.old_geometry);
+        // Everything above the first change stays where it is.
+        let cut = first.checked_sub(1).map_or([0; 3], |y| self.rows[y].end);
+        if moved.is_some() || stayed {
+            if first == 0 {
+                std::mem::swap(&mut out, &mut old);
+            } else {
+                old.truncate([0; 3]);
+                old.copy(&out, cut, out.lens(), 0.);
+            }
+        }
+        // Without rows to reuse, overwrite the same memory while it is still cached.
+        out.truncate(cut);
+        for (y, row) in grid.cells.iter().enumerate().skip(first) {
+            let start = out.lens();
+            let shifted = moved.and_then(|d| y.checked_add_signed(d));
+            let found = [Some(y), shifted].into_iter().flatten().find_map(|from| {
+                let span = self.old_rows.get(from).filter(|r| r.stamp == row.stamp)?;
+                (from >= first).then_some((from, *span))
+            });
+            if let Some((from, span)) = found {
+                let local = |at: [usize; 3]| std::array::from_fn(|i| at[i] - cut[i]);
+                let shift = (y as i32 - from as i32) * self.cell_h;
+                out.copy(&old, local(span.start), local(span.end), shift as f32);
+            } else {
+                self.build_row(
+                    row,
+                    (self.padding + y as i32 * self.cell_h) as f32,
+                    &mut out,
+                );
+            }
+            self.rows.push(RowSpan {
+                stamp: row.stamp,
+                start,
+                end: out.lens(),
+            });
+        }
+        self.geometry = out;
+        self.old_geometry = old;
+    }
+    fn build_row(&mut self, row: &crate::grid::Row, py: f32, out: &mut Geometry) {
+        #[cfg(test)]
+        {
+            self.rebuilt_rows += 1;
+        }
         let pad = self.padding as f32;
         let cw = self.cell_w as f32;
         let ch = self.cell_h as f32;
         let baseline = self.baseline;
         let palette = self.palette;
-
-        // Single pass over visible cells: coalesce horizontal background runs and
-        // batch glyph and decoration vertices into flat client arrays.
-        for (y, row) in grid.cells.iter().enumerate() {
-            let py = pad + y as f32 * ch;
-            let mut bg_run: Option<(f32, f32, [u8; 4])> = None;
-            for (x, cell) in row.iter().enumerate() {
-                let px = pad + x as f32 * cw;
-                if cell.style.inverse || cell.style.bg != crate::grid::Color::Default {
-                    let (r, g, b) = palette.style_colors(cell.style).1;
-                    let rgba = [r, g, b, 255];
-                    match &mut bg_run {
-                        Some((_, end_x, color)) if *color == rgba => *end_x = px + cw,
-                        Some((start_x, end_x, color)) => {
-                            push_color_quad(
-                                &mut self.bg_verts,
-                                *start_x,
-                                py,
-                                *end_x - *start_x,
-                                ch,
-                                *color,
-                            );
-                            bg_run = Some((px, px + cw, rgba));
-                        }
-                        None => bg_run = Some((px, px + cw, rgba)),
+        let mut bg_run: Option<(f32, f32, [u8; 4])> = None;
+        for (x, cell) in row.iter().enumerate() {
+            let px = pad + x as f32 * cw;
+            if cell.style.inverse || cell.style.bg != crate::grid::Color::Default {
+                let (r, g, b) = palette.style_colors(cell.style).1;
+                let rgba = [r, g, b, 255];
+                match &mut bg_run {
+                    Some((_, end_x, color)) if *color == rgba => *end_x = px + cw,
+                    Some((start_x, end_x, color)) => {
+                        push_color_quad(&mut out.bg, *start_x, py, *end_x - *start_x, ch, *color);
+                        bg_run = Some((px, px + cw, rgba));
                     }
-                } else if let Some((start_x, end_x, color)) = bg_run.take() {
-                    push_color_quad(&mut self.bg_verts, start_x, py, end_x - start_x, ch, color);
+                    None => bg_run = Some((px, px + cw, rgba)),
                 }
+            } else if let Some((start_x, end_x, color)) = bg_run.take() {
+                push_color_quad(&mut out.bg, start_x, py, end_x - start_x, ch, color);
+            }
 
-                let bytes = cell.text.as_bytes();
-                let is_placeholder = bytes.starts_with(crate::kitty::PLACEHOLDER_BYTES);
-                if is_placeholder {
-                    continue;
+            let bytes = cell.text.as_bytes();
+            let is_placeholder = bytes.starts_with(crate::kitty::PLACEHOLDER_BYTES);
+            if is_placeholder {
+                continue;
+            }
+
+            let has_deco = cell.style.underline || cell.style.strike;
+            if cell.width == 0 && !has_deco {
+                continue;
+            }
+
+            let (fg_r, fg_g, fg_b) = palette.style_colors(cell.style).0;
+            let fg_rgba = [fg_r, fg_g, fg_b, 255];
+
+            if has_deco {
+                if cell.style.underline {
+                    let (ur, ug, ub) =
+                        if cell.style.hidden || cell.style.ul == crate::grid::Color::Default {
+                            (fg_r, fg_g, fg_b)
+                        } else {
+                            palette.resolve(cell.style.ul, true)
+                        };
+                    push_color_quad(&mut out.deco, px, py + ch - 3., cw, 1., [ur, ug, ub, 255]);
                 }
-
-                let has_deco = cell.style.underline || cell.style.strike;
-                if cell.width == 0 && !has_deco {
-                    continue;
+                if cell.style.strike {
+                    push_color_quad(&mut out.deco, px, py + ch / 2., cw, 1., fg_rgba);
                 }
+            }
 
-                let (fg_r, fg_g, fg_b) = palette.style_colors(cell.style).0;
-                let fg_rgba = [fg_r, fg_g, fg_b, 255];
+            if cell.width == 0 || bytes.is_empty() || bytes == b" " {
+                continue;
+            }
 
-                if has_deco {
-                    if cell.style.underline {
-                        let (ur, ug, ub) =
-                            if cell.style.hidden || cell.style.ul == crate::grid::Color::Default {
-                                (fg_r, fg_g, fg_b)
-                            } else {
-                                palette.resolve(cell.style.ul, true)
-                            };
-                        push_color_quad(
-                            &mut self.deco_verts,
-                            px,
-                            py + ch - 3.,
-                            cw,
-                            1.,
-                            [ur, ug, ub, 255],
-                        );
-                    }
-                    if cell.style.strike {
-                        push_color_quad(&mut self.deco_verts, px, py + ch / 2., cw, 1., fg_rgba);
-                    }
-                }
-
-                if cell.width == 0 || bytes.is_empty() || bytes == b" " {
-                    continue;
-                }
-
-                if bytes.len() == 1 && bytes[0] < 128 {
-                    let b = bytes[0] as usize;
-                    let g = if self.ascii_loaded[b] {
-                        self.ascii_glyphs[b]
-                    } else {
-                        self.glyph(bytes[0] as char)
-                    };
-                    if let Some(glyph) = g {
-                        let gx = px + glyph.left;
-                        let gy = py + baseline - glyph.top;
+            if bytes.len() == 1 && bytes[0] < 128 {
+                let b = bytes[0] as usize;
+                let g = if self.ascii_loaded[b] {
+                    self.ascii_glyphs[b]
+                } else {
+                    self.glyph(bytes[0] as char)
+                };
+                if let Some(glyph) = g {
+                    let gx = px + glyph.left;
+                    let gy = py + baseline - glyph.top;
+                    push_tex_quad(&mut out.glyphs, gx, gy, glyph, cell.style.italic, fg_rgba);
+                    if cell.style.bold {
                         push_tex_quad(
-                            &mut self.glyph_verts,
-                            gx,
+                            &mut out.glyphs,
+                            gx + 1.0,
                             gy,
                             glyph,
                             cell.style.italic,
                             fg_rgba,
                         );
-                        if cell.style.bold {
-                            push_tex_quad(
-                                &mut self.glyph_verts,
-                                gx + 1.0,
-                                gy,
-                                glyph,
-                                cell.style.italic,
-                                fg_rgba,
-                            );
+                    }
+                }
+                continue;
+            }
+
+            if let Some(mask) = lines(cell.text.as_str()) {
+                let cx = px + cw / 2.;
+                let cy = py + ch / 2.;
+                match mask {
+                    16 => push_color_quad(&mut out.deco, px, py, cw, ch, fg_rgba),
+                    17 => push_color_quad(&mut out.deco, px, py, cw, ch / 2., fg_rgba),
+                    18 => push_color_quad(&mut out.deco, px, cy, cw, ch / 2., fg_rgba),
+                    19 => push_color_quad(&mut out.deco, px, py, cw / 2., ch, fg_rgba),
+                    20 => push_color_quad(&mut out.deco, cx, py, cw / 2., ch, fg_rgba),
+                    21 | 22 => {
+                        let (a, b) = if mask == 21 {
+                            (px, px + cw)
+                        } else {
+                            (px + cw, px)
+                        };
+                        out.deco.extend_from_slice(&[
+                            ColorVert {
+                                x: a,
+                                y: py,
+                                rgba: fg_rgba,
+                            },
+                            ColorVert {
+                                x: b,
+                                y: cy,
+                                rgba: fg_rgba,
+                            },
+                            ColorVert {
+                                x: b,
+                                y: cy,
+                                rgba: fg_rgba,
+                            },
+                            ColorVert {
+                                x: a,
+                                y: py + ch,
+                                rgba: fg_rgba,
+                            },
+                        ]);
+                    }
+                    _ => {
+                        if mask & 1 != 0 {
+                            push_color_quad(&mut out.deco, px, cy, cw / 2. + 1., 1., fg_rgba);
+                        }
+                        if mask & 2 != 0 {
+                            push_color_quad(&mut out.deco, cx, cy, cw / 2., 1., fg_rgba);
+                        }
+                        if mask & 4 != 0 {
+                            push_color_quad(&mut out.deco, cx, py, 1., ch / 2. + 1., fg_rgba);
+                        }
+                        if mask & 8 != 0 {
+                            push_color_quad(&mut out.deco, cx, cy, 1., ch / 2., fg_rgba);
                         }
                     }
-                    continue;
                 }
+                continue;
+            }
 
-                if let Some(mask) = lines(cell.text.as_str()) {
-                    let cx = px + cw / 2.;
-                    let cy = py + ch / 2.;
-                    match mask {
-                        16 => push_color_quad(&mut self.deco_verts, px, py, cw, ch, fg_rgba),
-                        17 => push_color_quad(&mut self.deco_verts, px, py, cw, ch / 2., fg_rgba),
-                        18 => push_color_quad(&mut self.deco_verts, px, cy, cw, ch / 2., fg_rgba),
-                        19 => push_color_quad(&mut self.deco_verts, px, py, cw / 2., ch, fg_rgba),
-                        20 => push_color_quad(&mut self.deco_verts, cx, py, cw / 2., ch, fg_rgba),
-                        21 | 22 => {
-                            let (a, b) = if mask == 21 {
-                                (px, px + cw)
-                            } else {
-                                (px + cw, px)
-                            };
-                            self.deco_verts.extend_from_slice(&[
-                                ColorVert {
-                                    x: a,
-                                    y: py,
-                                    rgba: fg_rgba,
-                                },
-                                ColorVert {
-                                    x: b,
-                                    y: cy,
-                                    rgba: fg_rgba,
-                                },
-                                ColorVert {
-                                    x: b,
-                                    y: cy,
-                                    rgba: fg_rgba,
-                                },
-                                ColorVert {
-                                    x: a,
-                                    y: py + ch,
-                                    rgba: fg_rgba,
-                                },
-                            ]);
-                        }
-                        _ => {
-                            if mask & 1 != 0 {
-                                push_color_quad(
-                                    &mut self.deco_verts,
-                                    px,
-                                    cy,
-                                    cw / 2. + 1.,
-                                    1.,
-                                    fg_rgba,
-                                );
-                            }
-                            if mask & 2 != 0 {
-                                push_color_quad(&mut self.deco_verts, cx, cy, cw / 2., 1., fg_rgba);
-                            }
-                            if mask & 4 != 0 {
-                                push_color_quad(
-                                    &mut self.deco_verts,
-                                    cx,
-                                    py,
-                                    1.,
-                                    ch / 2. + 1.,
-                                    fg_rgba,
-                                );
-                            }
-                            if mask & 8 != 0 {
-                                push_color_quad(&mut self.deco_verts, cx, cy, 1., ch / 2., fg_rgba);
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                for ch_val in cell.text.chars() {
-                    if let Some(glyph) = self.glyph(ch_val) {
-                        let gx = px + glyph.left;
-                        let gy = py + baseline - glyph.top;
+            for ch_val in cell.text.chars() {
+                if let Some(glyph) = self.glyph(ch_val) {
+                    let gx = px + glyph.left;
+                    let gy = py + baseline - glyph.top;
+                    push_tex_quad(&mut out.glyphs, gx, gy, glyph, cell.style.italic, fg_rgba);
+                    if cell.style.bold {
                         push_tex_quad(
-                            &mut self.glyph_verts,
-                            gx,
+                            &mut out.glyphs,
+                            gx + 1.0,
                             gy,
                             glyph,
                             cell.style.italic,
                             fg_rgba,
                         );
-                        if cell.style.bold {
-                            push_tex_quad(
-                                &mut self.glyph_verts,
-                                gx + 1.0,
-                                gy,
-                                glyph,
-                                cell.style.italic,
-                                fg_rgba,
-                            );
-                        }
                     }
                 }
             }
-            if let Some((start_x, end_x, color)) = bg_run {
-                push_color_quad(&mut self.bg_verts, start_x, py, end_x - start_x, ch, color);
-            }
+        }
+        if let Some((start_x, end_x, color)) = bg_run {
+            push_color_quad(&mut out.bg, start_x, py, end_x - start_x, ch, color);
+        }
+    }
+    fn draw_text(&mut self, grid: &Grid) {
+        self.update_rows(grid);
+        if self.atlas_full {
+            // Start over with the glyphs on screen. If even those do not fit, the rest stays blank.
+            self.reset_glyphs();
+            self.update_rows(grid);
+            self.atlas_full = false;
         }
 
         // SAFETY: paint has made the window context current on this thread and vertex slices live across glDrawArrays.
         unsafe {
-            if !self.bg_verts.is_empty() {
+            if !self.geometry.bg.is_empty() {
                 glDisable(0x0de1);
-                draw_color_quads(&self.bg_verts);
+                draw_color_quads(&self.geometry.bg);
             }
             self.draw_images(grid, 1);
-            if !self.glyph_verts.is_empty() {
+            if !self.geometry.glyphs.is_empty() {
                 glEnable(0x0de1);
                 glBindTexture(0x0de1, self.texture);
-                draw_tex_quads(&self.glyph_verts);
+                draw_tex_quads(&self.geometry.glyphs);
             }
-            if !self.deco_verts.is_empty() {
+            if !self.geometry.deco.is_empty() {
                 glDisable(0x0de1);
-                draw_color_quads(&self.deco_verts);
+                draw_color_quads(&self.geometry.deco);
             }
         }
     }
@@ -1433,52 +1522,47 @@ impl Renderer {
         }
     }
 }
+/// Append four vertices, written in place. Going through a stack array and memcpy stalls on
+/// store forwarding, which used to dominate building text geometry.
+#[inline(always)]
+fn push_quad<T>(verts: &mut Vec<T>, quad: impl Fn(usize) -> T) {
+    verts.reserve(4);
+    let len = verts.len();
+    for (i, slot) in verts.spare_capacity_mut()[..4].iter_mut().enumerate() {
+        slot.write(quad(i));
+    }
+    // SAFETY: the four elements past `len` were just initialized within the capacity.
+    unsafe { verts.set_len(len + 4) }
+}
 #[inline(always)]
 fn push_color_quad(verts: &mut Vec<ColorVert>, x: f32, y: f32, w: f32, h: f32, rgba: [u8; 4]) {
-    verts.extend_from_slice(&[
-        ColorVert { x, y, rgba },
-        ColorVert { x: x + w, y, rgba },
-        ColorVert {
-            x: x + w,
-            y: y + h,
-            rgba,
-        },
-        ColorVert { x, y: y + h, rgba },
-    ]);
+    push_quad(verts, |i| ColorVert {
+        x: if matches!(i, 1 | 2) { x + w } else { x },
+        y: if i >= 2 { y + h } else { y },
+        rgba,
+    });
 }
 #[inline(always)]
 fn push_tex_quad(verts: &mut Vec<TexVert>, x: f32, y: f32, g: Glyph, italic: bool, rgba: [u8; 4]) {
     let slant = if italic { g.h * 0.18 } else { 0. };
-    verts.extend_from_slice(&[
-        TexVert {
-            x: x + slant,
-            y,
-            u: g.u0,
-            v: g.v0,
-            rgba,
-        },
-        TexVert {
-            x: x + slant + g.w,
-            y,
-            u: g.u1,
-            v: g.v0,
-            rgba,
-        },
-        TexVert {
-            x: x + g.w,
-            y: y + g.h,
-            u: g.u1,
-            v: g.v1,
-            rgba,
-        },
-        TexVert {
-            x,
-            y: y + g.h,
-            u: g.u0,
-            v: g.v1,
-            rgba,
-        },
-    ]);
+    // Everything but the slant is a whole pixel. No round(): it is a libm call on x86-64.
+    let to = |v: f32| (v * SUBPIXEL) as i16;
+    let (left, right, slant) = (to(x), to(x + g.w), to(slant + 0.5 / SUBPIXEL));
+    let (top, bottom) = (to(y), to(y + g.h));
+    // Top left, top right, bottom right, bottom left.
+    push_quad(verts, |i| {
+        let (x, u) = if matches!(i, 1 | 2) {
+            (right, g.u1)
+        } else {
+            (left, g.u0)
+        };
+        let (x, y, v) = if i < 2 {
+            (x + slant, top, g.v0)
+        } else {
+            (x, bottom, g.v1)
+        };
+        TexVert { x, y, u, v, rgba }
+    });
 }
 unsafe fn draw_color_quads(verts: &[ColorVert]) {
     let stride = std::mem::size_of::<ColorVert>() as c_int;
@@ -1505,10 +1589,16 @@ unsafe fn draw_tex_quads(verts: &[TexVert]) {
         glEnableClientState(0x8074);
         glEnableClientState(0x8078);
         glEnableClientState(0x8076);
-        glVertexPointer(2, 0x1406, stride, base.cast());
+        // Vertices hold quarter pixels and texels.
+        glPushMatrix();
+        glScalef(1. / SUBPIXEL, 1. / SUBPIXEL, 1.);
+        glMatrixMode(0x1702);
+        glLoadIdentity();
+        glScalef(1. / ATLAS_SIZE as f32, 1. / ATLAS_SIZE as f32, 1.);
+        glVertexPointer(2, 0x1402, stride, base.cast());
         glTexCoordPointer(
             2,
-            0x1406,
+            0x1402,
             stride,
             base.add(std::mem::offset_of!(TexVert, u)).cast(),
         );
@@ -1519,6 +1609,9 @@ unsafe fn draw_tex_quads(verts: &[TexVert]) {
             base.add(std::mem::offset_of!(TexVert, rgba)).cast(),
         );
         glDrawArrays(7, 0, verts.len() as c_int);
+        glLoadIdentity();
+        glMatrixMode(0x1700);
+        glPopMatrix();
         glDisableClientState(0x8076);
         glDisableClientState(0x8078);
         glDisableClientState(0x8074);
@@ -1576,7 +1669,7 @@ fn tuiland_smoke() {
     }
     assert_eq!(std::env::var("SHELL").unwrap(), "/bin/sh");
     let mut renderer = Renderer::new().unwrap();
-    for mode in ["kitty-direct", "sixel"] {
+    for mode in ["kitty-direct", "kitty", "sixel"] {
         let pty = crate::pty::Pty::spawn(96, 30).unwrap();
         let mut term = crate::terminal::Terminal::new(96, 30, 0);
         let cmd = if std::env::var_os("TUILAND_DRIVER").is_some() {
@@ -1981,6 +2074,69 @@ fn crop_and_placeholder_pixels() {
             assert_eq!(read_cell(&r, col, row), [0, 0, 200]);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Requires SDL offscreen GL"]
+fn row_cache_is_minimal_and_exact() {
+    unsafe extern "C" {
+        fn glReadPixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, data: *mut c_void);
+        fn glReadBuffer(mode: u32);
+    }
+    let mut r = Renderer::new().unwrap();
+    let mut t = crate::terminal::Terminal::new(96, 30, 50);
+    let mut snap = Grid::new(96, 30, 0);
+    let shot = |r: &mut Renderer, snap: &Grid| {
+        r.paint(snap);
+        let mut px = vec![0u8; (r.width * r.height * 4) as usize];
+        // SAFETY: px holds the whole drawable, read from the buffer just painted.
+        unsafe {
+            glReadBuffer(0x0405);
+            glReadPixels(
+                0,
+                0,
+                r.width,
+                r.height,
+                0x1908,
+                0x1401,
+                px.as_mut_ptr().cast(),
+            );
+        }
+        px
+    };
+    let mut step = |seq: &str, rebuilt: usize| {
+        t.feed(seq.as_bytes(), &mut vec![]);
+        t.grid.visible_snapshot_into(&mut snap);
+        (r.rebuilt_rows, r.glyph_loads) = (0, 0);
+        let cached = shot(&mut r, &snap);
+        assert_eq!(r.rebuilt_rows, rebuilt, "{seq:?}");
+        assert_eq!(r.rebuilt_rows + r.glyph_loads > 0, rebuilt > 0);
+        // Nothing loads or builds twice, not even blank glyphs.
+        (r.rebuilt_rows, r.glyph_loads) = (0, 0);
+        shot(&mut r, &snap);
+        assert_eq!((r.rebuilt_rows, r.glyph_loads), (0, 0), "{seq:?}");
+        r.rows.clear();
+        assert!(cached == shot(&mut r, &snap), "{seq:?}");
+    };
+    let screen: String = (1..=30)
+        .map(|y| {
+            format!(
+                "\x1b[{y};1H\x1b[4{}mrow {y} 漢字\u{3000}\u{a0}│─\x1b[4mu\x1b[0m",
+                y % 7
+            )
+        })
+        .collect();
+    step(&screen, 30);
+    step("\x1b[5;3Hx", 1);
+    step("\x1b[H\x1b[2;2H", 0);
+    step("\x1b[30;1H\r\nnew", 1);
+    step("\r\na\r\nb\r\nc", 3);
+    step("\x1b[H\x1bM", 1);
+    step("\x1b[5;20r\x1b[20;1H\n\x1b[r", 1);
+    step("\x1b[5;20r\x1b[5;1H\x1bM\x1b[r\x1b[2;1Hx\x1b[29;1H漢", 3);
+    // An empty screen skips text altogether.
+    step("\x1b[2J", 0);
 }
 
 #[cfg(test)]
@@ -2558,3 +2714,7 @@ fn perf_bottlenecks() {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "perf.rs"]
+pub mod perf;

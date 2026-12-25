@@ -4,7 +4,12 @@ use crate::{
 };
 use arrayvec::ArrayVec;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use std::time::{Duration, Instant};
 
+/// Longest time a synchronized update (mode 2026) may hold back the screen. A program that dies
+/// inside one would otherwise freeze the window for good.
+pub const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
+const APC_LIMIT: usize = 65536;
 const OSC_LIMIT: usize = 1 << 20;
 
 #[derive(Default)]
@@ -44,6 +49,7 @@ pub struct Terminal {
     alternate: Option<(Grid, SavedCursor, SavedCursor)>,
     state: State,
     payload: Vec<u8>,
+    sixel: crate::sixel::Stream,
     params: ArrayVec<u8, 256>,
     utf8: ArrayVec<u8, 4>,
     pub style: Style,
@@ -53,6 +59,7 @@ pub struct Terminal {
     pub mouse_mode: u16,
     pub mouse_sgr: bool,
     pub synchronized: bool,
+    sync_since: Option<Instant>,
     pub removed_image: bool,
     pub palette: Palette,
     pub osc52: Osc52Mode,
@@ -78,6 +85,7 @@ impl Terminal {
             alternate: None,
             state: State::Ground,
             payload: vec![],
+            sixel: Default::default(),
             params: ArrayVec::new(),
             utf8: ArrayVec::new(),
             style: Style::default(),
@@ -87,6 +95,7 @@ impl Terminal {
             mouse_mode: 0,
             mouse_sgr: false,
             synchronized: false,
+            sync_since: None,
             removed_image: false,
             palette: Palette::DEFAULT,
             osc52: Osc52Mode::Write,
@@ -110,6 +119,34 @@ impl Terminal {
         if let Some((alt, _, _)) = &mut self.alternate {
             alt.resize(cols, rows);
         }
+    }
+    /// End an overdue synchronized update. Returns the time left if one is still allowed to run.
+    pub fn expire_sync(&mut self, now: Instant) -> Option<Duration> {
+        if !self.synchronized {
+            return None;
+        }
+        let left = SYNC_TIMEOUT.saturating_sub(now.duration_since(self.sync_since?));
+        if left.is_zero() {
+            self.synchronized = false;
+            return None;
+        }
+        Some(left)
+    }
+    /// RIS: back to the initial state. History and user configuration stay.
+    fn reset(&mut self) {
+        if let Some((primary, _, _)) = self.alternate.take() {
+            self.grid = primary;
+        }
+        let old = &mut self.grid;
+        let mut next = Self::new(old.cols, old.rows, old.scrollback_limit);
+        next.set_cell_size(old.cell_w, old.cell_h);
+        next.grid.scrollback = std::mem::take(&mut old.scrollback);
+        next.palette = self.palette;
+        next.osc52 = self.osc52;
+        next.pending_title = self.pending_title.take();
+        next.pending_clipboard = self.pending_clipboard.take();
+        next.payload = std::mem::take(&mut self.payload);
+        *self = next;
     }
     pub fn scroll_view(&mut self, delta: isize) -> bool {
         if self.alternate.is_some() {
@@ -171,6 +208,22 @@ impl Terminal {
                     }
                     continue;
                 }
+                // Bulk path for everything that is not ASCII. A truncated or invalid
+                // sequence is left to byte().
+                if b0 >= 0x80 {
+                    let n = rest.iter().position(|b| *b < 0x80).unwrap_or(rest.len());
+                    let text = match std::str::from_utf8(&rest[..n]) {
+                        Ok(text) => text,
+                        Err(e) => std::str::from_utf8(&rest[..e.valid_up_to()]).unwrap_or(""),
+                    };
+                    if let Some(last) = text.chars().next_back() {
+                        self.grid.put_str(text, self.style);
+                        self.last = Some(last);
+                        update = Update::Pending;
+                        rest = &rest[text.len()..];
+                        continue;
+                    }
+                }
                 // Fast path for plain CSI SGR (`ESC [ <digits/;> m`) in Ground state.
                 if b0 == 0x1b && rest.len() >= 3 && rest[1] == b'[' {
                     let mut j = 2;
@@ -186,6 +239,19 @@ impl Terminal {
                         continue;
                     }
                 }
+                // A complete Kitty command inside this read needs no copy into `payload`.
+                if rest.starts_with(b"\x1b_")
+                    && let Some(end) = memchr::memchr(0x1b, &rest[2..])
+                    && end <= APC_LIMIT
+                    && rest.get(end + 3) == Some(&b'\\')
+                {
+                    self.apc(&rest[2..end + 2], replies);
+                    if !self.grid.kitty.receiving() {
+                        update = Update::Pending;
+                    }
+                    rest = &rest[end + 4..];
+                    continue;
+                }
             }
             // Image and OSC payloads contain no terminator bytes before BEL/ESC.
             // Keep one extra byte on overflow so truncated strings are never decoded.
@@ -195,7 +261,7 @@ impl Terminal {
                         crate::graphics::LIMIT,
                         memchr::memchr(0x1b, rest).unwrap_or(rest.len()),
                     ),
-                    State::Apc => (65536, memchr::memchr(0x1b, rest).unwrap_or(rest.len())),
+                    State::Apc => (APC_LIMIT, memchr::memchr(0x1b, rest).unwrap_or(rest.len())),
                     State::Osc => (
                         OSC_LIMIT,
                         memchr::memchr2(0x07, 0x1b, rest).unwrap_or(rest.len()),
@@ -204,6 +270,9 @@ impl Terminal {
                 };
                 let take = end.min((limit + 1).saturating_sub(self.payload.len()));
                 self.payload.extend_from_slice(&rest[..take]);
+                if matches!(self.state, State::Dcs) {
+                    self.sixel.feed(&self.payload);
+                }
                 rest = &rest[end..];
                 if rest.is_empty() {
                     break;
@@ -322,6 +391,7 @@ impl Terminal {
                     b'*' | b'+' | b'%' | b'#' => self.state = State::IgnoreOne,
                     b'P' => {
                         self.payload.clear();
+                        self.sixel.reset();
                         self.state = State::Dcs
                     }
                     b'_' => {
@@ -342,14 +412,7 @@ impl Terminal {
                             self.grid.cursor_y = self.grid.cursor_y.saturating_sub(1);
                         }
                     }
-                    b'c' => {
-                        self.grid.clear();
-                        self.style = Style::default();
-                        self.grid.erase_bg = Color::Default;
-                        self.line_sets = [false; 2];
-                        self.active_set = 0;
-                        self.insert = false;
-                    }
+                    b'c' => self.reset(),
                     _ => {}
                 }
             }
@@ -388,7 +451,7 @@ impl Terminal {
             State::Dcs => self.state = State::DcsEsc,
             State::DcsEsc => {
                 if b == b'\\' && self.payload.len() <= crate::graphics::LIMIT {
-                    crate::sixel::draw(&mut self.grid, &self.payload);
+                    self.sixel.draw(&mut self.grid, &self.payload);
                 }
                 self.state = if b == b'\\' {
                     State::Ground
@@ -398,12 +461,10 @@ impl Terminal {
             }
             State::Apc => self.state = State::ApcEsc,
             State::ApcEsc => {
-                if b == b'\\' && self.payload.len() <= 65536 {
-                    let mut kitty = std::mem::take(&mut self.grid.kitty);
-                    let count = self.grid.images.len() + kitty.virtual_count();
-                    kitty.handle(&mut self.grid, &self.payload, replies);
-                    self.removed_image |= self.grid.images.len() + kitty.virtual_count() < count;
-                    self.grid.kitty = kitty;
+                if b == b'\\' && self.payload.len() <= APC_LIMIT {
+                    let payload = std::mem::take(&mut self.payload);
+                    self.apc(&payload, replies);
+                    self.payload = payload;
                 }
                 self.state = if b == b'\\' {
                     State::Ground
@@ -412,6 +473,13 @@ impl Terminal {
                 }
             }
         }
+    }
+    fn apc(&mut self, data: &[u8], replies: &mut Vec<u8>) {
+        let mut kitty = std::mem::take(&mut self.grid.kitty);
+        let count = self.grid.images.len() + kitty.virtual_count();
+        kitty.handle(&mut self.grid, data, replies);
+        self.removed_image |= self.grid.images.len() + kitty.virtual_count() < count;
+        self.grid.kitty = kitty;
     }
     fn osc(&mut self, replies: &mut Vec<u8>) {
         use std::io::Write;
@@ -714,9 +782,8 @@ impl Terminal {
                 let count = n(0, 1).min(self.grid.cols - x);
                 self.grid.cells[self.grid.cursor_y][x..x + count]
                     .fill(crate::grid::Cell::blank(self.style.bg));
-                self.grid.dirty[self.grid.cursor_y] = true;
+                self.grid.touch(self.grid.cursor_y);
                 self.grid.has_text |= self.style.bg != Color::Default;
-                self.grid.cell_version = self.grid.cell_version.wrapping_add(1);
             }
             b'L' => self.grid.insert_lines(n(0, 1)),
             b'M' => self.grid.delete_lines(n(0, 1)),
@@ -804,14 +871,18 @@ impl Terminal {
                     self.saved_cursor = primary;
                     self.restore_cursor();
                     self.saved_cursor = saved;
-                    self.grid.mark_all();
                 }
             }
             1000 | 1002 | 1003 => self.mouse_mode = if enabled { value as u16 } else { 0 },
             1004 => self.focus_events = enabled,
             1006 => self.mouse_sgr = enabled,
             2004 => self.bracketed_paste = enabled,
-            2026 => self.synchronized = enabled,
+            2026 => {
+                if enabled && !self.synchronized {
+                    self.sync_since = Some(Instant::now());
+                }
+                self.synchronized = enabled;
+            }
             _ => {}
         }
     }
@@ -1005,6 +1076,63 @@ mod tests {
 #[cfg(test)]
 mod tui_tests {
     use super::*;
+    #[test]
+    fn synchronized_update_expires() {
+        let mut t = Terminal::new(8, 2, 0);
+        assert_eq!(t.expire_sync(Instant::now()), None);
+        t.feed(b"\x1b[?2026hX", &mut vec![]);
+        let now = Instant::now();
+        assert!(t.expire_sync(now).is_some_and(|left| left <= SYNC_TIMEOUT));
+        // Repeating the start does not extend the deadline.
+        t.feed(b"\x1b[?2026h", &mut vec![]);
+        assert_eq!(t.expire_sync(now + SYNC_TIMEOUT), None);
+        assert!(!t.synchronized);
+        // The mode works again afterwards.
+        t.feed(b"\x1b[?2026l\x1b[?2026h", &mut vec![]);
+        assert!(t.synchronized && t.expire_sync(Instant::now()).is_some());
+    }
+    #[test]
+    fn ris_restores_initial_state() {
+        let mut t = Terminal::new(20, 5, 10);
+        t.feed(
+            b"old\r\n\n\n\n\n\n\x1b[?1049h\x1b[?1;6;1003;1004;1006;2004;2026h\x1b[?25;7l",
+            &mut vec![],
+        );
+        t.feed(b"\x1b[2;3r\x1b[4h\x1b(0\x1b[3 q\x1b[>1u\x1b[41mtext\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;AAAA\x1b\\", &mut vec![]);
+        t.set_cell_size(9, 18);
+        t.feed(b"\x1bcq", &mut vec![]);
+        let g = &t.grid;
+        assert!(!t.synchronized && !t.app_cursor && !t.bracketed_paste && !t.focus_events);
+        assert!(!t.mouse_sgr && t.mouse_mode == 0 && t.on_primary());
+        assert!(g.cursor_visible && g.autowrap && !g.origin && g.cursor_shape == 0);
+        assert_eq!((g.scroll_top, g.scroll_bottom, g.keyboard_flags), (0, 4, 0));
+        assert_eq!((g.cell_w, g.cell_h, g.cursor_x, g.cursor_y), (9, 18, 1, 0));
+        assert_eq!(g.cells[0][0].text.as_str(), "q");
+        assert_eq!(g.cells[0][0].style, Style::default());
+        assert!(g.scrollback.iter().any(|r| r[0].text.as_str() == "o"));
+    }
+    /// Results must not depend on where reads split the stream.
+    #[test]
+    fn split_reads_do_not_change_the_result() {
+        let mut stream = "日本語 mixed│text\r\n\x1b[31m赤\x1b[0m é\u{301}😀"
+            .as_bytes()
+            .to_vec();
+        stream.extend(
+            b"\xe6\x97\xff\xc0ok\x1b_Ga=T,f=24,s=1,v=1,i=1;/wAA\x1b\\\x1b_Gbad\x1b\\end\xe3\x81",
+        );
+        stream.extend(b"\x82\x1b_Ga=T,f=24,s=1,v=1;AP8A\x1b\\");
+        let mut whole = Terminal::new(14, 4, 3);
+        let mut expected = vec![];
+        whole.feed(&stream, &mut expected);
+        for step in 1..stream.len() {
+            let mut t = Terminal::new(14, 4, 3);
+            let mut r = vec![];
+            stream.chunks(step).for_each(|c| t.feed(c, &mut r));
+            assert_eq!(t.grid.cells, whole.grid.cells, "step {step}");
+            assert_eq!(t.grid.images.len(), whole.grid.images.len());
+            assert_eq!(r, expected);
+        }
+    }
     #[test]
     fn status_bar_and_partial_scroll() {
         let mut t = Terminal::new(6, 4, 0);

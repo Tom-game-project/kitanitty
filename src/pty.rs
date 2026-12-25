@@ -113,6 +113,7 @@ impl Pty {
             }
         }
     }
+    #[cfg(test)]
     pub fn write_all(&self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
             let n = self.try_write(bytes)?;

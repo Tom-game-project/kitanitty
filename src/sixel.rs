@@ -1,4 +1,8 @@
 use crate::{graphics::*, grid::Grid};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, Condvar, Mutex},
+};
 
 #[inline(always)]
 fn parse_num(s: &[u8], i: &mut usize) -> Option<usize> {
@@ -280,191 +284,166 @@ fn decode_band_slice(
     Some((max_w, work))
 }
 
+/// Selected colour after `s`, given the one selected before it.
+fn last_color(s: &[u8], palette: &[[u8; 4]; 256], col: [u8; 4]) -> [u8; 4] {
+    memchr::memrchr(b'#', s)
+        .and_then(|hash| parse_num(s, &mut (hash + 1)))
+        .map_or(col, |idx| palette[idx & 255])
+}
+
+/// Decode consecutive bands into `dst`, whose rows start at the first band. Rows past the
+/// declared image height are missing from `dst`; their data is validated but not drawn.
+fn decode_bands(
+    s: &[u8],
+    dst: &mut [[u8; 4]],
+    w: usize,
+    palette: &[[u8; 4]; 256],
+    mut col: [u8; 4],
+    transparent: bool,
+) -> Option<Decoded> {
+    // Initialize the background here so that it lands in this worker's cache.
+    dst.fill([0, 0, 0, if transparent { 0 } else { 255 }]);
+    let (mut max_w, mut work) = (0, 0);
+    let mut rows = &mut dst[..];
+    for band in memchr::memchr_iter(b'-', s)
+        .chain(std::iter::once(s.len()))
+        .scan(0, |start, end| {
+            let band = &s[*start..end];
+            *start = end + 1;
+            Some(band)
+        })
+    {
+        let (px, rest) = rows.split_at_mut(rows.len().min(w * 6));
+        rows = rest;
+        let (bw, bwork) = decode_band_slice(band, px, w, px.len() / w, palette, col)?;
+        max_w = max_w.max(bw);
+        work += bwork;
+        col = last_color(band, palette, col);
+    }
+    let opaque = !transparent || all_opaque(dst.as_flattened());
+    Some((max_w, work, opaque))
+}
+
 fn decode_parallel(
     body: &[u8],
     pixels: &mut [[u8; 4]],
-    dims: (usize, usize),
-    palette: &[[u8; 4]; 256],
-    init_col: [u8; 4],
-    raster_info: (usize, usize),
+    w: usize,
+    h: usize,
+    head: &Header,
     transparent: bool,
 ) -> Option<bool> {
-    let (w, h) = dims;
-    let (init_max_w, declared_h) = raster_info;
-    // Split body into per-band slices separated by '-'.
-    let mut bands: Vec<(usize, usize, [u8; 4])> = Vec::with_capacity(h.div_ceil(6) + 2);
-    let mut start = 0usize;
-    let mut col = init_col;
-    for pos in memchr::memchr_iter(b'-', body).chain(std::iter::once(body.len())) {
-        let band = &body[start..pos];
-        bands.push((start, pos, col));
-        // Find the last color selector `#n` in this band to seed the next band.
-        if let Some(hash) = memchr::memrchr(b'#', band) {
-            let mut j = hash + 1;
-            if let Some(idx) = parse_num(band, &mut j) {
-                col = palette[idx & 255];
-            }
-        }
-        start = pos + 1;
+    let mut ends: Vec<usize> = memchr::memchr_iter(b'-', body).collect();
+    // A terminal '-' does not start another band.
+    if ends.last().is_none_or(|&e| e + 1 < body.len()) {
+        ends.push(body.len());
     }
-    // Strip empty trailing band after a terminal '-'.
-    while bands.last().is_some_and(|&(a, b, _)| a == b) {
-        bands.pop();
-    }
-    if bands.is_empty() {
+    if ends.len() * 6 >= 8192 + 6 {
         return None;
     }
-    if bands.len() * 6 >= 8192 + 6 {
-        return None;
-    }
-    let max_h = bands.len() * 6;
-    let final_h = if declared_h > 0 { declared_h } else { max_h };
+    let final_h = if head.declared_h > 0 {
+        head.declared_h
+    } else {
+        ends.len() * 6
+    };
     if final_h != h {
         return None;
     }
-
-    let bg_px = if transparent {
-        [0, 0, 0, 0]
-    } else {
-        [0, 0, 0, 255]
-    };
-    let workers = worker_count().min(bands.len());
-    let chunk_bands = bands.len().div_ceil(workers);
-    let body_ptr = body.as_ptr() as usize;
-    let pal_ptr = palette.as_ptr() as usize;
-    let bands_ptr = bands.as_ptr() as usize;
-    let num_chunks = bands.len().div_ceil(chunk_bands);
-
-    use std::sync::{Arc, Condvar, Mutex};
-    let state = Arc::new((
-        Mutex::new((num_chunks, init_max_w, 0usize, true, true)),
-        Condvar::new(),
-    ));
-
-    let mut band_idx = 0usize;
-    let mut rem_pixels = pixels;
-    let mut local_task = None;
-    let mut jobs: Vec<Box<dyn FnOnce() + Send + 'static>> =
-        Vec::with_capacity(num_chunks.saturating_sub(1));
-
-    for chunk_i in 0..num_chunks {
-        let count = chunk_bands.min(bands.len() - band_idx);
-        let y0 = band_idx * 6;
-        let rows_in_chunk = h.saturating_sub(y0).min(count * 6);
-        let (dst, rest) = rem_pixels.split_at_mut(rows_in_chunk * w);
-        rem_pixels = rest;
-        let dst_ptr = dst.as_mut_ptr() as usize;
-        let dst_len = dst.len();
-        let b_start = band_idx;
-        let b_count = count;
-        band_idx += count;
-
-        let run = move || {
-            // SAFETY: body, palette, bands and disjoint dst slices remain live until
-            // decode_parallel waits for all chunks to complete on `state`.
-            unsafe {
-                let pal = &*(pal_ptr as *const [[u8; 4]; 256]);
-                let band_list = std::slice::from_raw_parts(
-                    (bands_ptr as *const (usize, usize, [u8; 4])).add(b_start),
-                    b_count,
-                );
-                let dst_slice = std::slice::from_raw_parts_mut(dst_ptr as *mut [u8; 4], dst_len);
-                // Parallel background initialization directly inside each worker's L2 cache.
-                dst_slice.fill(bg_px);
-                let mut local_w = 0usize;
-                let mut local_work = 0usize;
-                let mut ok = true;
-                for (bi, &(s0, s1, c0)) in band_list.iter().enumerate() {
-                    let row_off = bi * 6;
-                    let avail_rows = rows_in_chunk.saturating_sub(row_off).min(6);
-                    let slice =
-                        std::slice::from_raw_parts((body_ptr as *const u8).add(s0), s1 - s0);
-                    let px_slice = &mut dst_slice[row_off * w..(row_off + avail_rows) * w];
-                    if let Some((bw, bwork)) =
-                        decode_band_slice(slice, px_slice, w, avail_rows, pal, c0)
-                    {
-                        local_w = local_w.max(bw);
-                        local_work += bwork;
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                let opaque = if !transparent {
-                    true
-                } else if ok {
-                    // Check whether every pixel in this chunk became opaque (alpha == 255).
-                    let mut alpha_and = 255u8;
-                    for px in dst_slice.iter() {
-                        alpha_and &= px[3];
-                    }
-                    alpha_and == 255
-                } else {
-                    false
-                };
-                (local_w, local_work, ok, opaque)
-            }
-        };
-
-        if chunk_i + 1 == num_chunks {
-            local_task = Some(run);
-        } else {
-            let st = Arc::clone(&state);
-            jobs.push(Box::new(move || {
-                let (lw, lwork, ok, op) = run();
-                let mut g = st.0.lock().unwrap();
-                g.0 -= 1;
-                g.1 = g.1.max(lw);
-                g.2 += lwork;
-                g.3 &= ok;
-                g.4 &= op;
-                if g.0 == 0 {
-                    st.1.notify_one();
-                }
-            }));
-        }
+    // More chunks than workers, since bands differ in cost.
+    let per_chunk = ends.len().div_ceil(worker_count() * 2);
+    let mut parts = Vec::new();
+    let mut rows = pixels;
+    let (mut start, mut col) = (0, head.col);
+    for chunk in ends.chunks(per_chunk) {
+        let end = chunk[chunk.len() - 1];
+        let s = &body[start..end];
+        let (dst, rest) = rows.split_at_mut(rows.len().min(chunk.len() * 6 * w));
+        rows = rest;
+        parts.push(Mutex::new((s, dst, col, None)));
+        col = last_color(s, &head.palette, col);
+        start = end + 1;
     }
-    if !jobs.is_empty() {
-        spawn_batch(jobs);
+    let ok = parallel_for(parts.len(), &|i| {
+        let mut part = parts[i].lock().unwrap();
+        let (s, dst, col, out) = &mut *part;
+        *out = decode_bands(s, dst, w, &head.palette, *col, transparent);
+    });
+    if !ok {
+        return None;
     }
-
-    // Any remaining rows below the last band (if declared_h > bands.len() * 6).
-    let mut rem_opaque = !transparent;
-    if !rem_pixels.is_empty() {
-        rem_pixels.fill(bg_px);
-    } else {
-        rem_opaque = true;
+    let (mut max_w, mut work, mut opaque) = (head.max_w, 0, !transparent || rows.is_empty());
+    for part in parts {
+        let (pw, pwork, po) = part.into_inner().ok()?.3?;
+        max_w = max_w.max(pw);
+        work += pwork;
+        opaque &= po;
     }
-
-    if let Some(run) = local_task {
-        let (lw, lwork, ok, op) = run();
-        let mut g = state.0.lock().unwrap();
-        g.0 -= 1;
-        g.1 = g.1.max(lw);
-        g.2 += lwork;
-        g.3 &= ok;
-        g.4 &= op;
-        while g.0 > 0 {
-            g = state.1.wait(g).unwrap();
-        }
-        if !g.3 || g.2 > LIMIT || g.1 != w {
-            return None;
-        }
-        return Some(g.4 && rem_opaque);
-    }
-    Some(!transparent)
+    rows.fill([0, 0, 0, if transparent { 0 } else { 255 }]);
+    (work <= LIMIT && max_w == w).then_some(opaque)
 }
 
-fn decode_into(s: &[u8], w: usize, h: usize, transparent: bool) -> Option<(Vec<u8>, bool)> {
-    let len = size(w, h)?;
+/// Raster attributes and palette definitions before the first pixel.
+struct Header {
+    palette: [[u8; 4]; 256],
+    col: [u8; 4],
+    max_w: usize,
+    declared_h: usize,
+    body: usize,
+}
+
+/// `#n` selects a colour and `#n;kind;a;b;c` also defines it. `i` is just past the '#'.
+fn color(s: &[u8], i: &mut usize, palette: &mut [[u8; 4]; 256]) -> Option<([u8; 4], bool)> {
+    let idx = parse_num(s, i)? & 255;
+    let defines = s.get(*i) == Some(&b';');
+    if defines {
+        *i += 1;
+        let kind = parse_num(s, i)?;
+        let mut p = [0usize; 3];
+        for v in &mut p {
+            if s.get(*i) != Some(&b';') {
+                break;
+            }
+            *i += 1;
+            *v = parse_num(s, i)?;
+        }
+        let pct = |v: usize| ((v.min(100) * 255 + 50) / 100) as u8;
+        match kind {
+            1 => palette[idx] = hls(p[0], p[1], p[2]),
+            2 => palette[idx] = [pct(p[0]), pct(p[1]), pct(p[2]), 255],
+            _ => {}
+        }
+    }
+    Some((palette[idx], defines))
+}
+
+/// DEC HLS: hue 0 is blue, 120 red and 240 green.
+fn hls(h: usize, l: usize, s: usize) -> [u8; 4] {
+    let (l, s) = (l.min(100) as f32 / 100., s.min(100) as f32 / 100.);
+    let hue = ((h + 240) % 360) as f32 / 60.;
+    let c = (1. - (2. * l - 1.).abs()) * s;
+    let x = c * (1. - (hue % 2. - 1.).abs());
+    let (r, g, b) = match hue as u8 {
+        0 => (c, x, 0.),
+        1 => (x, c, 0.),
+        2 => (0., c, x),
+        3 => (0., x, c),
+        4 => (x, 0., c),
+        _ => (c, 0., x),
+    };
+    let to = |v: f32| ((v + l - c / 2.) * 255.).round() as u8;
+    [to(r), to(g), to(b), 255]
+}
+
+fn header(s: &[u8]) -> Option<Header> {
     let mut palette = [[255u8; 4]; 256];
     palette[0] = [0, 0, 0, 255];
-    let mut col = palette[0];
-    let mut max_w = 0usize;
-    let mut declared_h = 0usize;
-    let mut i = 0usize;
-
-    // Parse leading raster attributes and palette definitions before the first pixel.
+    let mut head = Header {
+        col: palette[0],
+        palette,
+        max_w: 0,
+        declared_h: 0,
+        body: 0,
+    };
+    let mut i = 0;
     while i < s.len() {
         match s[i] {
             b'"' => {
@@ -477,63 +456,44 @@ fn decode_into(s: &[u8], w: usize, h: usize, transparent: bool) -> Option<(Vec<u
                     }
                     i += 1;
                 }
-                max_w = max_w.max(a[2]);
-                declared_h = a[3];
+                head.max_w = head.max_w.max(a[2]);
+                head.declared_h = a[3];
             }
             b'#' => {
-                let save = i;
-                i += 1;
-                let idx = parse_num(s, &mut i)? & 255;
-                if i < s.len() && s[i] == b';' {
-                    i += 1;
-                    let kind = parse_num(s, &mut i)?;
-                    let mut p = [0usize; 3];
-                    for v in &mut p {
-                        if i >= s.len() || s[i] != b';' {
-                            break;
-                        }
-                        i += 1;
-                        *v = parse_num(s, &mut i)?;
-                    }
-                    if kind == 2 {
-                        palette[idx] = [
-                            ((p[0].min(100) * 255 + 50) / 100) as u8,
-                            ((p[1].min(100) * 255 + 50) / 100) as u8,
-                            ((p[2].min(100) * 255 + 50) / 100) as u8,
-                            255,
-                        ];
-                    }
-                    col = palette[idx];
-                } else {
-                    i = save;
+                let mut next = i + 1;
+                let (col, defines) = color(s, &mut next, &mut head.palette)?;
+                if !defines {
                     break;
                 }
+                head.col = col;
+                i = next;
             }
             b' ' | b'\n' | b'\r' | b'\t' => i += 1,
             _ => break,
         }
     }
+    head.body = i;
+    Some(head)
+}
+
+fn decode_into(s: &[u8], w: usize, h: usize, transparent: bool) -> Option<(Vec<u8>, bool)> {
+    let len = size(w, h)?;
+    let mut head = header(s)?;
 
     // Parallelize both buffer init and band decoding for large streams without mid-stream palette changes.
-    let body = &s[i..];
+    let body = &s[head.body..];
     if body.len() >= 65536 && h >= 48 && memchr::memchr(b';', body).is_none() {
         let mut rgba = take_buffer_dirty(len);
         let pixels = rgba.as_chunks_mut::<4>().0;
-        if let Some(opaque) = decode_parallel(
-            body,
-            pixels,
-            (w, h),
-            &palette,
-            col,
-            (max_w, declared_h),
-            transparent,
-        ) {
+        if let Some(opaque) = decode_parallel(body, pixels, w, h, &head, transparent) {
             return Some((rgba, opaque));
         }
         return_buffer(rgba);
         return None;
     }
 
+    let (mut col, mut max_w, mut declared_h, mut i) =
+        (head.col, head.max_w, head.declared_h, head.body);
     let mut rgba = take_buffer_zeroed(len);
     let pixels = rgba.as_chunks_mut::<4>().0;
     if !transparent {
@@ -686,30 +646,7 @@ fn decode_into(s: &[u8], w: usize, h: usize, transparent: bool) -> Option<(Vec<u
                     max_h = y + 6;
                 }
             }
-            b'#' => {
-                let idx = parse_num(s, &mut i)? & 255;
-                if i < s.len() && s[i] == b';' {
-                    i += 1;
-                    let kind = parse_num(s, &mut i)?;
-                    let mut p = [0usize; 3];
-                    for v in &mut p {
-                        if i >= s.len() || s[i] != b';' {
-                            break;
-                        }
-                        i += 1;
-                        *v = parse_num(s, &mut i)?;
-                    }
-                    if kind == 2 {
-                        palette[idx] = [
-                            ((p[0].min(100) * 255 + 50) / 100) as u8,
-                            ((p[1].min(100) * 255 + 50) / 100) as u8,
-                            ((p[2].min(100) * 255 + 50) / 100) as u8,
-                            255,
-                        ];
-                    }
-                }
-                col = palette[idx];
-            }
+            b'#' => col = color(s, &mut i, &mut head.palette)?.0,
             b'$' => x = 0,
             b'-' => {
                 x = 0;
@@ -766,13 +703,18 @@ fn raster(s: &[u8]) -> Option<(usize, usize)> {
     (w != 0 && h != 0).then_some((w, h))
 }
 
-pub fn draw(grid: &mut Grid, data: &[u8]) -> Option<()> {
+/// Split a DCS payload into its parameters and Sixel data.
+fn split(data: &[u8]) -> Option<(bool, &[u8])> {
     let q = memchr::memchr(b'q', data)?;
     if !data[..q].iter().all(|b| b.is_ascii_digit() || *b == b';') {
         return None;
     }
     let transparent = data[..q].split(|&b| b == b';').nth(1) == Some(&b"1"[..]);
-    let s = &data[q + 1..];
+    Some((transparent, &data[q + 1..]))
+}
+
+pub fn draw(grid: &mut Grid, data: &[u8]) -> Option<()> {
+    let (transparent, s) = split(data)?;
     // Most producers declare the raster dimensions. Fall back to
     // measurement for omitted dimensions or a raster wider than advertised.
     let declared = raster(s);
@@ -788,8 +730,14 @@ pub fn draw(grid: &mut Grid, data: &[u8]) -> Option<()> {
             let (rgba, opaque) = decode_into(s, measured.0, measured.1, transparent)?;
             Some((measured.0, measured.1, rgba, opaque))
         })?;
+    place(grid, Image::new_rgba(w, h, rgba, opaque)?);
+    Some(())
+}
+
+fn place(grid: &mut Grid, image: Arc<Image>) {
+    let (w, h) = (image.w, image.h);
     grid.place(Placement {
-        image: Image::new_rgba(w, h, rgba, opaque)?,
+        image,
         x: grid.cursor_x as i32,
         y: grid.cursor_y as i32,
         w,
@@ -803,11 +751,286 @@ pub fn draw(grid: &mut Grid, data: &[u8]) -> Option<()> {
     for _ in 1..h.div_ceil(cell_h) {
         grid.linefeed()
     }
-    Some(())
+}
+
+/// Bytes of complete bands to collect before handing them to a worker.
+const STREAM_CHUNK: usize = 32 << 10;
+/// Smallest piece for one worker. Small enough to spread a single read over several workers.
+const STREAM_PIECE: usize = 12 << 10;
+
+/// Width used, pixels written, and whether all rows are opaque.
+type Decoded = (usize, usize, bool);
+
+/// Output shared with the workers. Each job writes its own rows only.
+struct Canvas {
+    ptr: *mut [u8; 4],
+    buf: Mutex<Vec<u8>>,
+    // Unfinished jobs, and the combined (width, work, opaque) or None after a failure.
+    state: Mutex<(usize, Option<Decoded>)>,
+    cv: Condvar,
+}
+// SAFETY: `ptr` points into `buf`, which is neither resized nor moved out of before all jobs
+// finished, and jobs receive disjoint row ranges.
+unsafe impl Send for Canvas {}
+unsafe impl Sync for Canvas {}
+impl Canvas {
+    fn finish(&self, part: Option<Decoded>) {
+        let mut state = self.state.lock().unwrap();
+        state.0 -= 1;
+        state.1 = match (state.1, part) {
+            (Some(a), Some(b)) => Some((a.0.max(b.0), a.1.saturating_add(b.1), a.2 && b.2)),
+            _ => None,
+        };
+        if state.0 == 0 {
+            self.cv.notify_all();
+        }
+    }
+}
+struct Active {
+    canvas: Arc<Canvas>,
+    palette: Arc<[[u8; 4]; 256]>,
+    w: usize,
+    h: usize,
+    transparent: bool,
+    col: [u8; 4],
+    // Payload offset and row of the first band not handed out yet.
+    next: usize,
+    row: usize,
+}
+impl Active {
+    /// Hand out all bands up to `end` in pieces. The calling thread takes the last one if `last`.
+    fn dispatch_all(&mut self, payload: &[u8], end: usize, last: bool) -> bool {
+        while end - self.next > STREAM_PIECE
+            && let Some(cut) = memchr::memchr(b'-', &payload[self.next + STREAM_PIECE..end])
+        {
+            if !self.dispatch(payload, self.next + STREAM_PIECE + cut, false) {
+                return false;
+            }
+        }
+        self.next >= end || self.dispatch(payload, end, last)
+    }
+    /// Hand out `payload[self.next..end]`, a run of whole bands. False if it needs `draw`.
+    fn dispatch(&mut self, payload: &[u8], end: usize, inline: bool) -> bool {
+        let s = &payload[self.next..end];
+        // Palette or raster changes in the middle need sequential decoding.
+        if memchr::memchr(b';', s).is_some() {
+            return false;
+        }
+        let rows = (memchr::memchr_iter(b'-', s).count() + 1) * 6;
+        let y0 = self.row.min(self.h);
+        let y1 = (self.row + rows).min(self.h);
+        let (canvas, palette) = (Arc::clone(&self.canvas), Arc::clone(&self.palette));
+        let (w, transparent, col) = (self.w, self.transparent, self.col);
+        self.col = last_color(s, &self.palette, col);
+        self.next = end + 1;
+        self.row += rows;
+        canvas.state.lock().unwrap().0 += 1;
+        let run = move |s: &[u8]| {
+            let part = catch_unwind(AssertUnwindSafe(|| {
+                // SAFETY: rows y0..y1 lie inside the canvas, belong to this job alone, and the
+                // Arc keeps the canvas alive.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(canvas.ptr.add(y0 * w), (y1 - y0) * w)
+                };
+                decode_bands(s, dst, w, &palette, col, transparent)
+            }));
+            canvas.finish(part.ok().flatten());
+        };
+        if inline {
+            run(s);
+        } else {
+            let mut owned = take_buffer_dirty(s.len());
+            owned.copy_from_slice(s);
+            spawn_decode(move || {
+                run(&owned);
+                return_buffer(owned);
+            });
+        }
+        true
+    }
+}
+
+/// Decodes bands while the rest of the image is still in transit. This is only a head start:
+/// whenever the data is unusual, the complete payload goes through `draw` instead.
+#[derive(Default)]
+pub struct Stream {
+    active: Option<Active>,
+    rejected: bool,
+}
+impl Stream {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+    /// Look at the payload received so far.
+    pub fn feed(&mut self, payload: &[u8]) {
+        if self.rejected || payload.len() < STREAM_CHUNK {
+            return;
+        }
+        if self.active.is_none() {
+            self.active = Self::start(payload);
+            if self.active.is_none() {
+                self.rejected = true;
+                return;
+            }
+        }
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        if payload.len() < active.next + STREAM_CHUNK {
+            return;
+        }
+        if let Some(end) = memchr::memrchr(b'-', &payload[active.next..]) {
+            let end = active.next + end;
+            if !active.dispatch_all(payload, end, false) {
+                self.reset();
+                self.rejected = true;
+            }
+        }
+    }
+    fn start(payload: &[u8]) -> Option<Active> {
+        let (transparent, s) = split(payload)?;
+        let (w, h) = raster(s)?;
+        let head = header(s)?;
+        // The header must be complete, not cut off by the end of this read.
+        if h < 48 || head.body + 64 > s.len() || (head.max_w, head.declared_h) != (w, h) {
+            return None;
+        }
+        let mut buf = take_buffer_dirty(size(w, h)?);
+        Some(Active {
+            canvas: Arc::new(Canvas {
+                ptr: buf.as_mut_ptr().cast(),
+                buf: Mutex::new(buf),
+                state: Mutex::new((0, Some((w, 0, true)))),
+                cv: Condvar::new(),
+            }),
+            palette: Arc::new(head.palette),
+            w,
+            h,
+            transparent,
+            col: head.col,
+            next: payload.len() - s.len() + head.body,
+            row: 0,
+        })
+    }
+    /// The payload is complete: place the image.
+    pub fn draw(&mut self, grid: &mut Grid, payload: &[u8]) -> Option<()> {
+        let active = self.active.take();
+        self.reset();
+        if let Some(image) = active.and_then(|a| Self::finish(a, payload)) {
+            place(grid, image);
+            return Some(());
+        }
+        draw(grid, payload)
+    }
+    fn finish(mut active: Active, payload: &[u8]) -> Option<Arc<Image>> {
+        let tail_ok = active.dispatch_all(payload, payload.len(), true);
+        let canvas = &active.canvas;
+        while canvas.state.lock().unwrap().0 > 0 && run_queued_job() {}
+        let mut state = canvas.state.lock().unwrap();
+        while state.0 > 0 {
+            state = canvas.cv.wait(state).unwrap();
+        }
+        let result = state.1;
+        drop(state);
+        let mut buf = std::mem::take(&mut *canvas.buf.lock().unwrap());
+        let (w, h) = (active.w, active.h);
+        let Some((max_w, work, mut opaque)) = result.filter(|_| tail_ok) else {
+            return_buffer(buf);
+            return None;
+        };
+        if max_w != w || work > LIMIT || active.row >= 8192 + 6 {
+            return_buffer(buf);
+            return None;
+        }
+        if active.row < h {
+            let alpha = if active.transparent { 0 } else { 255 };
+            buf.as_chunks_mut::<4>().0[active.row * w..].fill([0, 0, 0, alpha]);
+            opaque &= !active.transparent;
+        }
+        Image::new_rgba(w, h, buf, opaque)
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `bands` full-width bands with `h` declared rows.
+    fn banded(w: usize, h: usize, bands: usize) -> Vec<u8> {
+        let mut s = format!("0;1q\"1;1;{w};{h}#0;2;100;0;0#1;2;0;100;0");
+        for band in 0..bands {
+            s += &format!("#{}", band % 2);
+            s.extend((0..w).map(|x| (63 + ((x * 7 + band) % 64) as u8) as char));
+            s.push('-');
+        }
+        s.into_bytes()
+    }
+    fn streamed(data: &[u8], step: usize) -> Grid {
+        let mut g = Grid::new(80, 20, 0);
+        let mut stream = Stream::default();
+        for end in (step..data.len()).step_by(step) {
+            stream.feed(&data[..end]);
+        }
+        stream.draw(&mut g, data);
+        g
+    }
+
+    /// More bands than declared rows used to index past the image, and the unwinding
+    /// thread freed buffers that other workers were still writing.
+    #[test]
+    fn more_bands_than_declared_height_is_clipped() {
+        for (h, bands) in [(48, 200), (800, 169), (900, 176), (1051, 200), (1199, 200)] {
+            let data = banded(400, h, bands);
+            assert!(data.len() > 65536);
+            let mut g = Grid::new(80, 20, 0);
+            draw(&mut g, &data).unwrap();
+            let im = &g.images[0].image;
+            assert_eq!((im.w, im.h), (400, h));
+            // An extra palette definition forces the sequential decoder.
+            let mut seq = data.clone();
+            seq.extend(b"#0;2;100;0;0");
+            let mut expected = Grid::new(80, 20, 0);
+            draw(&mut expected, &seq).unwrap();
+            assert!(im.pixels() == expected.images[0].image.pixels());
+            assert!(streamed(&data, 13_000).images[0].image.pixels() == im.pixels());
+        }
+    }
+    #[test]
+    fn streaming_matches_complete_decode() {
+        let plain = banded(600, 300, 50);
+        let short = banded(600, 400, 50);
+        // Falls back: palette change in the middle, and data wider than declared.
+        let mut palette = banded(600, 300, 25);
+        palette.extend(b"#1;2;0;0;100");
+        palette.extend(&banded(600, 300, 25)[40..]);
+        let mut wide = banded(600, 300, 49);
+        wide.extend(vec![b'~'; 700]);
+        for data in [plain, short, palette, wide] {
+            let mut whole = Grid::new(80, 20, 0);
+            draw(&mut whole, &data);
+            for step in [997, 13_000, 40_000] {
+                let g = streamed(&data, step);
+                assert_eq!(g.images.len(), whole.images.len());
+                for (a, b) in g.images.iter().zip(&whole.images) {
+                    assert_eq!((a.w, a.h), (b.w, b.h));
+                    assert_eq!(a.image.is_opaque(), b.image.is_opaque());
+                    assert!(a.image.pixels() == b.image.pixels());
+                }
+            }
+        }
+    }
+    #[test]
+    fn hls_palette() {
+        for (def, rgb) in [
+            ("0;50;100", [0, 0, 255]),
+            ("120;50;100", [255, 0, 0]),
+            ("240;50;100", [0, 255, 0]),
+            ("77;100;0", [255, 255, 255]),
+        ] {
+            let mut g = Grid::new(5, 3, 0);
+            draw(&mut g, format!("0;1q#1;1;{def}~").as_bytes()).unwrap();
+            assert_eq!(g.images[0].image.pixels().unwrap()[..3], rgb);
+        }
+    }
     #[test]
     fn palette_repeat_scroll() {
         let mut g = Grid::new(5, 3, 0);

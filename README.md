@@ -1,6 +1,6 @@
 # kitanitty
 
-Minimal terminal emulator in Rust. Supports Sixel, Kitty direct image transfers (including source cropping and Unicode placeholders), Kitty keyboard protocol (flag 1), scrollback viewing, OSC 0/2/52, focus events, HiDPI scaling, and a zero-dependency Ghostty-style configuration file.
+Minimal terminal emulator in Rust. Supports Sixel, Kitty image transfers over the PTY, files and shared memory (including source cropping and Unicode placeholders), Kitty keyboard protocol (flag 1), scrollback viewing, OSC 0/2/52, focus events, HiDPI scaling, and a zero-dependency Ghostty-style configuration file.
 
 ## Copy, paste and scrollback
 
@@ -50,17 +50,20 @@ kitanitty --help | --version
 
 - `src/config.rs`: zero-dependency `key = value` config parser, CLI flags, and color palette.
 - `src/pty.rs`: POSIX PTY creation, shell/command launch, resize, and SIGWINCH.
+- `src/io.rs`: the I/O thread. Sole reader and writer of the PTY, and publisher of the newest frame.
+- `src/graphics.rs`: worker pool, bounded buffer pool, images and placements.
+- `src/sixel.rs`, `src/kitty.rs`, `src/transfer.rs`: image decoders, and file/shared memory transfers.
 - `src/terminal.rs`: byte oriented VT/ANSI state machine (including OSC 0/2/4/10/11/12/52 and focus mode 1004). Terminal state is owned by the I/O thread.
-- `src/grid.rs`: fixed size visible cell rows, bounded `VecDeque` scrollback with anchored scrollback view, alternate screen storage, and per row dirty flags.
+- `src/grid.rs`: fixed size visible cell rows, bounded `VecDeque` scrollback with anchored scrollback view, alternate screen storage, and per row content stamps.
 - `src/keys.rs`: SDL keycode encoding for xterm modifiers and Kitty keyboard protocol flag 1.
 - `src/render.rs`: SDL2 window, HiDPI-aware OpenGL drawing, FreeType glyph atlas with dynamic cell metrics, and IME cursor rect updates.
-- `src/main.rs`: event-driven window loop, wake pipe + SDL wake events for zero-polling idle, PTY input, and a bounded channel for rendered snapshots.
+- `src/main.rs`: event-driven window loop, wake pipe + SDL wake events for zero-polling idle, and drawing of the newest published frame.
 
-The I/O thread parses PTY output. The window thread owns the OpenGL context. Synchronized output mode 2026 delays frame publication until the mode is disabled. The channel is bounded to keep the producer from creating an unbounded queue.
+The I/O thread parses PTY output. The window thread owns the OpenGL context. Synchronized output mode 2026 delays frame publication until the mode is disabled, for at most one second. Only the newest frame is kept, so a slow window never holds up the parser.
 
 ## Build and run
 
-Install Rust (1.85+ for edition 2024), SDL2, OpenGL, and FreeType development libraries. On Debian or Ubuntu:
+Install Rust (1.88+), SDL2, OpenGL, and FreeType development libraries. On Debian or Ubuntu:
 
 ```sh
 sudo apt install build-essential libsdl2-dev libgl-dev libfreetype-dev fonts-noto-core
@@ -136,7 +139,7 @@ cargo build --release --all-targets
 ./target/release/tuiland --no-gpu -p kitty-direct ./target/release/examples/simple_shm
 ```
 
-Expect a moving gradient. Move the pointer, resize the window and press Ctrl+Backslash to exit. Replace `kitty-direct` with `sixel` for the other decoder. Select the protocol explicitly because automatic detection may choose text blocks. The shared memory mode `-p kitty` is unsupported.
+Expect a moving gradient. Move the pointer, resize the window and press Ctrl+Backslash to exit. Replace `kitty-direct` with `sixel` for the other decoder. Select the protocol explicitly because automatic detection may choose text blocks. On Linux, `-p kitty` transfers frames through shared memory and is the fastest mode.
 
 To display tuiland inside tmux with Kitty Unicode placeholders (wrapping each APC chunk, virtual placement, and delete in `DCS tmux;` with doubled ESC bytes), apply [patches/tuiland-tmux-kitty.patch](patches/tuiland-tmux-kitty.patch) to your tuiland checkout, enable `allow-passthrough on` in tmux, and run `-p kitty-direct`:
 
@@ -151,6 +154,17 @@ For an optional Linux integration test, run this in the kitanitty repository wit
 ```sh
 SHELL=/bin/sh SDL_VIDEODRIVER=offscreen TUILAND_BIN_DIR="/path/to/tuiland/target/release" cargo test tuiland_smoke -- --ignored
 ```
+
+## Performance gate
+
+`scripts/perf-gate.sh [BASE]` compares the working tree with a base revision (default `HEAD`) on the same machine. It builds both, runs the same suites alternately, prints every metric and exits with an error when one is more than 10 percent slower. Run it before committing a change to a hot path.
+
+```sh
+scripts/perf-gate.sh            # against HEAD
+ROUNDS=9 LIMIT=5 scripts/perf-gate.sh 81c82bd
+```
+
+`src/perf.rs` measures parsing, text and image frames up to the finished GPU work. `tests/e2e.rs` starts the real binary and measures complete round trips through the PTY. Timing depends on the machine, so `cargo test` checks amounts of work instead: rows copied per snapshot, geometry rows rebuilt and glyphs loaded per frame, images kept, and buffer memory.
 
 ## Image performance checks
 
@@ -168,7 +182,7 @@ SDL_VIDEODRIVER=offscreen cargo test image_replacement_pixels -- --ignored
 
 ## Current limits
 
-Kitty supports direct RGB, RGBA and PNG transfers with optional zlib compression, source rectangle cropping (`x`, `y`, `w`, `h`), z-index layering, placement by ID, virtual placements (`U=1`) with Unicode placeholders (`U+10EEEE`), and deletion by ID or all. File (`t=f`) and shared memory (`t=s`) transfers are unsupported. Kitty keyboard protocol supports disambiguate mode (flag 1) and per-screen stack push/pop. Sixel supports RGB palette definitions, repeats and transparent backgrounds. Images are limited to 8192 pixels per axis and 64 MiB decoded. Images scroll off the visible grid without being retained in scrollback. Each published snapshot redraws the visible grid. GPU instancing and dirty row uploads are pending.
+Kitty supports RGB, RGBA and PNG with optional zlib compression, sent directly (`t=d`), in regular files (`t=f`, `t=t`) or, on Linux, in shared memory (`t=s`), source rectangle cropping (`x`, `y`, `w`, `h`), z-index layering, placement by ID, virtual placements (`U=1`) with Unicode placeholders (`U+10EEEE`), and deletion by ID or all. Files below `/proc`, `/sys` and `/dev` are refused, except for `/dev/shm`. Kitty keyboard protocol supports disambiguate mode (flag 1) and per-screen stack push/pop. Sixel supports RGB and HLS palette definitions, repeats and transparent backgrounds. Images are limited to 8192 pixels per axis and 64 MiB decoded. Images scroll off the visible grid without being retained in scrollback. Each published change redraws the window from cached row geometry; partial GPU updates are pending.
 
 ## License
 
