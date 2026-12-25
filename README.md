@@ -26,7 +26,7 @@ The I/O thread parses PTY output. The window thread owns the OpenGL context. Syn
 
 ## Build and run
 
-Install Rust, SDL2, OpenGL, and FreeType development libraries. On Debian or Ubuntu:
+Install Rust (1.85+ for edition 2024), SDL2, OpenGL, and FreeType development libraries. On Debian or Ubuntu:
 
 ```sh
 sudo apt install build-essential libsdl2-dev libgl-dev libfreetype-dev fonts-noto-core
@@ -97,25 +97,25 @@ kitten icat --transfer-mode=stream --unicode-placeholder=yes image.png
 Run `cargo run --release --locked` from this repository in a graphical session. In the new terminal window, use an existing tuiland release build and its Wayland test client.
 
 ```sh
-cd ~/subject/tuiland
+cd /path/to/tuiland
 cargo build --release --all-targets
 ./target/release/tuiland --no-gpu -p kitty-direct ./target/release/examples/simple_shm
 ```
 
 Expect a moving gradient. Move the pointer, resize the window and press Ctrl+Backslash to exit. Replace `kitty-direct` with `sixel` for the other decoder. Select the protocol explicitly because automatic detection may choose text blocks. The shared memory mode `-p kitty` is unsupported.
 
-To display tuiland inside tmux with Kitty Unicode placeholders (wrapping each APC chunk, virtual placement, and delete in `DCS tmux;` with doubled ESC bytes), apply [patches/tuiland-tmux-kitty.patch](patches/tuiland-tmux-kitty.patch) to `~/subject/tuiland`, enable `allow-passthrough on` in tmux, and run `-p kitty-direct`:
+To display tuiland inside tmux with Kitty Unicode placeholders (wrapping each APC chunk, virtual placement, and delete in `DCS tmux;` with doubled ESC bytes), apply [patches/tuiland-tmux-kitty.patch](patches/tuiland-tmux-kitty.patch) to your tuiland checkout, enable `allow-passthrough on` in tmux, and run `-p kitty-direct`:
 
 ```sh
-git -C ~/subject/tuiland apply /path/to/kitanitty/patches/tuiland-tmux-kitty.patch
-cargo build --release --manifest-path ~/subject/tuiland/Cargo.toml
+git -C /path/to/tuiland apply /path/to/kitanitty/patches/tuiland-tmux-kitty.patch
+cargo build --release --manifest-path /path/to/tuiland/Cargo.toml
 ./target/release/tuiland --no-gpu -p kitty-direct ./target/release/examples/simple_shm
 ```
 
 For an optional Linux integration test, run this in the kitanitty repository with a writable XDG_RUNTIME_DIR, Unix socket support and SDL offscreen OpenGL.
 
 ```sh
-SHELL=/bin/sh SDL_VIDEODRIVER=offscreen TUILAND_BIN_DIR="$HOME/subject/tuiland/target/release" cargo test tuiland_smoke -- --ignored
+SHELL=/bin/sh SDL_VIDEODRIVER=offscreen TUILAND_BIN_DIR="/path/to/tuiland/target/release" cargo test tuiland_smoke -- --ignored
 ```
 
 ## Image performance checks
@@ -135,3 +135,7 @@ SDL_VIDEODRIVER=offscreen cargo test image_replacement_pixels -- --ignored
 ## Current limits
 
 Kitty supports direct RGB, RGBA and PNG transfers with optional zlib compression, source rectangle cropping (`x`, `y`, `w`, `h`), z-index layering, placement by ID, virtual placements (`U=1`) with Unicode placeholders (`U+10EEEE`), and deletion by ID or all. File (`t=f`) and shared memory (`t=s`) transfers are unsupported. Kitty keyboard protocol supports disambiguate mode (flag 1) and per-screen stack push/pop. Sixel supports RGB palette definitions, repeats and transparent backgrounds. Images are limited to 8192 pixels per axis and 64 MiB decoded. Images scroll off the visible grid without being retained in scrollback. Each published snapshot redraws the visible grid. GPU instancing and dirty row uploads are pending.
+
+## License
+
+Licensed under the [Mozilla Public License 2.0](LICENSE) (`MPL-2.0`).

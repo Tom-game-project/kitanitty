@@ -2,6 +2,8 @@
 name = "kitanitty"
 version = "0.1.0"
 edition = "2024"
+license = "MPL-2.0"
+description = "Minimal, fast terminal emulator in Rust with Sixel and Kitty graphics support"
 
 [dependencies]
 memchr = "2"
