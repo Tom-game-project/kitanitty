@@ -22,6 +22,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rows = (renderer.height / renderer.cell_h).max(1) as usize;
     let pty = Arc::new(pty::Pty::spawn(cols as u16, rows as u16)?);
     let (frames_tx, frames_rx) = mpsc::sync_channel::<(grid::Grid, bool, u16, bool, bool)>(2);
+    let (recycle_tx, recycle_rx) = mpsc::channel::<grid::Grid>();
+    let io_recycle_tx = recycle_tx.clone();
     let (resize_tx, resize_rx) = mpsc::channel::<(usize, usize)>();
     let reader = Arc::clone(&pty);
     std::thread::spawn(move || {
@@ -95,15 +97,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     && (n <= 0 || frame_end || last_frame.elapsed() >= Duration::from_millis(2))
                 {
                     removed_at = None;
-                    pending = frames_tx
-                        .try_send((
-                            terminal.grid.visible_snapshot(),
-                            terminal.app_cursor,
-                            terminal.mouse_mode,
-                            terminal.mouse_sgr,
-                            terminal.bracketed_paste,
-                        ))
-                        .is_err();
+                    let mut snap = recycle_rx.try_recv().unwrap_or_else(|_| {
+                        grid::Grid::new(terminal.grid.cols, terminal.grid.rows, 0)
+                    });
+                    terminal.grid.visible_snapshot_into(&mut snap);
+                    pending = match frames_tx.try_send((
+                        snap,
+                        terminal.app_cursor,
+                        terminal.mouse_mode,
+                        terminal.mouse_sgr,
+                        terminal.bracketed_paste,
+                    )) {
+                        Ok(()) => false,
+                        Err(mpsc::TrySendError::Full((returned, ..))) => {
+                            let _ = io_recycle_tx.send(returned);
+                            true
+                        }
+                        Err(mpsc::TrySendError::Disconnected(_)) => break,
+                    };
                     last_frame = Instant::now();
                 }
                 if bytes.is_empty() {
@@ -148,7 +159,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         loop {
             match frames_rx.try_recv() {
-                Ok(frame) => latest = Some(frame),
+                Ok(frame) => {
+                    if let Some((old, ..)) = latest.replace(frame) {
+                        let _ = recycle_tx.send(old);
+                    }
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             }
@@ -165,7 +180,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 renderer.selection.clear();
             }
-            visible = grid;
+            let prev = std::mem::replace(&mut visible, grid);
+            let _ = recycle_tx.send(prev);
             app_cursor = cursor;
             mouse_mode = mouse;
             mouse_sgr = sgr;

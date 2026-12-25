@@ -77,6 +77,12 @@ unsafe extern "C" {
     );
     fn glPixelStorei(parameter: u32, value: c_int);
     fn glDeleteTextures(n: c_int, textures: *const u32);
+    fn glEnableClientState(array: u32);
+    fn glDisableClientState(array: u32);
+    fn glVertexPointer(size: c_int, ty: u32, stride: c_int, ptr: *const c_void);
+    fn glColorPointer(size: c_int, ty: u32, stride: c_int, ptr: *const c_void);
+    fn glTexCoordPointer(size: c_int, ty: u32, stride: c_int, ptr: *const c_void);
+    fn glDrawArrays(mode: u32, first: c_int, count: c_int);
 }
 #[repr(C)]
 struct FtGeneric {
@@ -160,12 +166,30 @@ unsafe extern "C" {
 
 #[derive(Clone, Copy)]
 struct Glyph {
-    x: f32,
-    y: f32,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
     w: f32,
     h: f32,
     left: f32,
     top: f32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ColorVert {
+    x: f32,
+    y: f32,
+    rgba: [u8; 4],
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TexVert {
+    x: f32,
+    y: f32,
+    u: f32,
+    v: f32,
+    rgba: [u8; 4],
 }
 fn clipboard_key(key: i32, mods: u16) -> Option<Event> {
     let shift = mods & 3 != 0;
@@ -237,9 +261,9 @@ impl ImageBatch {
             {
                 return false;
             }
-            // A newer RGB tile hides an older tile with the same bounds.
+            // A newer opaque tile hides an older tile with the same bounds.
             // Keep both placements so deletion can reveal the older one.
-            if p.image.rgb {
+            if p.image.opaque {
                 self.covered.insert(rect);
             }
             self.live.insert(p.image.key);
@@ -257,8 +281,13 @@ pub struct Renderer {
     fallbacks: Vec<*mut FtFace>,
     images: HashMap<u64, Texture>,
     batch: ImageBatch,
+    bg_verts: Vec<ColorVert>,
+    glyph_verts: Vec<TexVert>,
+    deco_verts: Vec<ColorVert>,
     texture: u32,
     glyphs: HashMap<char, Glyph>,
+    ascii_glyphs: [Option<Glyph>; 128],
+    ascii_loaded: [bool; 128],
     atlas_x: i32,
     atlas_y: i32,
     atlas_row_h: i32,
@@ -389,6 +418,7 @@ impl Renderer {
                 0x1401,
                 ptr::null(),
             );
+            glPixelStorei(0x0cf5, 4);
             glEnable(0x0be2);
             glBlendFunc(0x0302, 0x0303);
             Ok(Self {
@@ -401,8 +431,13 @@ impl Renderer {
                 fallbacks,
                 images: HashMap::new(),
                 batch: ImageBatch::default(),
+                bg_verts: Vec::with_capacity(4096),
+                glyph_verts: Vec::with_capacity(16384),
+                deco_verts: Vec::with_capacity(2048),
                 texture,
                 glyphs: HashMap::new(),
+                ascii_glyphs: [None; 128],
+                ascii_loaded: [false; 128],
                 atlas_x: 0,
                 atlas_y: 0,
                 atlas_row_h: 0,
@@ -518,10 +553,28 @@ impl Renderer {
         }
         out
     }
+    #[inline]
     fn glyph(&mut self, ch: char) -> Option<Glyph> {
+        let code = ch as usize;
+        if code < 128 {
+            if self.ascii_loaded[code] {
+                return self.ascii_glyphs[code];
+            }
+            let g = self.load_glyph(ch);
+            self.ascii_loaded[code] = true;
+            self.ascii_glyphs[code] = g;
+            return g;
+        }
         if let Some(g) = self.glyphs.get(&ch) {
             return Some(*g);
         }
+        let g = self.load_glyph(ch);
+        if let Some(glyph) = g {
+            self.glyphs.insert(ch, glyph);
+        }
+        g
+    }
+    fn load_glyph(&mut self, ch: char) -> Option<Glyph> {
         // SAFETY: face is valid, and FreeType owns bitmap data until the next glyph load.
         unsafe {
             let face = std::iter::once(self.face)
@@ -562,6 +615,7 @@ impl Renderer {
                 );
             }
             glBindTexture(0x0de1, self.texture);
+            glPixelStorei(0x0cf5, 1);
             glTexSubImage2D(
                 0x0de1,
                 0,
@@ -573,9 +627,12 @@ impl Renderer {
                 0x1401,
                 pixels.as_ptr().cast(),
             );
+            glPixelStorei(0x0cf5, 4);
             let glyph = Glyph {
-                x: self.atlas_x as f32,
-                y: self.atlas_y as f32,
+                u0: self.atlas_x as f32 / 1024.0,
+                v0: self.atlas_y as f32 / 1024.0,
+                u1: (self.atlas_x + w) as f32 / 1024.0,
+                v1: (self.atlas_y + h) as f32 / 1024.0,
                 w: w as f32,
                 h: h as f32,
                 left: slot.bitmap_left as f32,
@@ -583,7 +640,6 @@ impl Renderer {
             };
             self.atlas_x += w + 1;
             self.atlas_row_h = self.atlas_row_h.max(h);
-            self.glyphs.insert(ch, glyph);
             Some(glyph)
         }
     }
@@ -618,36 +674,43 @@ impl Renderer {
                     continue;
                 }
                 let im = &p.image;
-                let needs_blend = !im.rgb;
+                let needs_blend = !im.opaque;
                 if blending != needs_blend {
-                    if im.rgb {
+                    if im.opaque {
                         glDisable(0x0be2)
                     } else {
                         glEnable(0x0be2)
                     }
                     blending = needs_blend;
                 }
-                let tex = self.images.entry(im.key).or_insert_with(|| {
+                let tex = if let Some(tex) = self.images.get(&im.key) {
+                    tex
+                } else {
+                    let Some(raw_pixels) = im.pixels() else {
+                        continue;
+                    };
                     let size = (im.w, im.h);
                     // Keep RGB compact in snapshots. Convert one tile at a time for
                     // the driver's native four-byte upload path.
-                    let (format, pixels) = if im.rgb && im.w * im.h > 1024 * 1024 {
+                    let (format, pixels, unpack_align) = if im.rgb && im.w * im.h > 1024 * 1024 {
                         // Large images go directly to GL to bound staging memory.
-                        (0x1907, im.pixels.as_ptr().cast())
+                        (0x1907, raw_pixels.as_ptr().cast(), 1)
                     } else if im.rgb {
-                        batch.upload.clear();
-                        batch.upload.extend(
-                            im.pixels
-                                .as_chunks::<3>()
-                                .0
-                                .iter()
-                                .map(|&[r, g, b]| [r, g, b, 255]),
-                        );
-                        (0x1908, batch.upload.as_ptr().cast())
+                        let px_count = im.w * im.h;
+                        batch.upload.resize(px_count, [0, 0, 0, 255]);
+                        for (dst, &[r, g, b]) in
+                            batch.upload.iter_mut().zip(raw_pixels.as_chunks::<3>().0)
+                        {
+                            *dst = [r, g, b, 255];
+                        }
+                        (0x1908, batch.upload.as_ptr().cast(), 4)
                     } else {
-                        (0x1908, im.pixels.as_ptr().cast())
+                        (0x1908, raw_pixels.as_ptr().cast(), 4)
                     };
-                    if let Some(i) = batch.retired.iter().rposition(|t| t.size == size) {
+                    if unpack_align != 4 {
+                        glPixelStorei(0x0cf5, unpack_align);
+                    }
+                    let tex = if let Some(i) = batch.retired.iter().rposition(|t| t.size == size) {
                         let tex = batch.retired.swap_remove(i);
                         glBindTexture(0x0de1, tex.name);
                         glTexSubImage2D(
@@ -661,27 +724,32 @@ impl Renderer {
                             0x1401,
                             pixels,
                         );
-                        return tex;
+                        tex
+                    } else {
+                        let mut name = 0;
+                        glGenTextures(1, &mut name);
+                        glBindTexture(0x0de1, name);
+                        for param in [0x2800, 0x2801] {
+                            glTexParameteri(0x0de1, param, 0x2600)
+                        }
+                        glTexImage2D(
+                            0x0de1,
+                            0,
+                            0x1908,
+                            im.w as i32,
+                            im.h as i32,
+                            0,
+                            format,
+                            0x1401,
+                            pixels,
+                        );
+                        Texture { name, size }
+                    };
+                    if unpack_align != 4 {
+                        glPixelStorei(0x0cf5, 4);
                     }
-                    let mut name = 0;
-                    glGenTextures(1, &mut name);
-                    glBindTexture(0x0de1, name);
-                    for param in [0x2800, 0x2801] {
-                        glTexParameteri(0x0de1, param, 0x2600)
-                    }
-                    glTexImage2D(
-                        0x0de1,
-                        0,
-                        0x1908,
-                        im.w as i32,
-                        im.h as i32,
-                        0,
-                        format,
-                        0x1401,
-                        pixels,
-                    );
-                    Texture { name, size }
-                });
+                    self.images.entry(im.key).or_insert(tex)
+                };
                 glBindTexture(0x0de1, tex.name);
                 let [u0, v0, u1, v1] = p.src;
                 let x0 = (p.x * self.cell_w) as f32;
@@ -721,134 +789,228 @@ impl Renderer {
         unsafe { SDL_GL_SwapWindow(self.window) }
     }
     fn draw_text(&mut self, grid: &Grid) {
-        // SAFETY: paint has made the window context current on this thread.
-        unsafe {
-            glDisable(0x0de1);
-            glBegin(7);
-            for (y, row) in grid.cells.iter().enumerate() {
-                for (x, cell) in row.iter().enumerate() {
-                    if cell.style.inverse || cell.style.bg != crate::grid::Color::Default {
-                        let (r, g, b) = cell.style.colors().1;
-                        glColor4ub(r, g, b, 255);
-                        quad(
-                            x as f32 * self.cell_w as f32,
-                            y as f32 * self.cell_h as f32,
-                            self.cell_w as f32,
-                            self.cell_h as f32,
+        self.bg_verts.clear();
+        self.glyph_verts.clear();
+        self.deco_verts.clear();
+        let cw = self.cell_w as f32;
+        let ch = self.cell_h as f32;
+
+        // Single pass over visible cells: coalesce horizontal background runs and
+        // batch glyph and decoration vertices into flat client arrays.
+        for (y, row) in grid.cells.iter().enumerate() {
+            let py = y as f32 * ch;
+            let mut bg_run: Option<(f32, f32, [u8; 4])> = None;
+            for (x, cell) in row.iter().enumerate() {
+                let px = x as f32 * cw;
+                if cell.style.inverse || cell.style.bg != crate::grid::Color::Default {
+                    let (r, g, b) = cell.style.colors().1;
+                    let rgba = [r, g, b, 255];
+                    match &mut bg_run {
+                        Some((_, end_x, color)) if *color == rgba => *end_x = px + cw,
+                        Some((start_x, end_x, color)) => {
+                            push_color_quad(
+                                &mut self.bg_verts,
+                                *start_x,
+                                py,
+                                *end_x - *start_x,
+                                ch,
+                                *color,
+                            );
+                            bg_run = Some((px, px + cw, rgba));
+                        }
+                        None => bg_run = Some((px, px + cw, rgba)),
+                    }
+                } else if let Some((start_x, end_x, color)) = bg_run.take() {
+                    push_color_quad(&mut self.bg_verts, start_x, py, end_x - start_x, ch, color);
+                }
+
+                let bytes = cell.text.as_bytes();
+                let is_placeholder = bytes.starts_with(crate::kitty::PLACEHOLDER_BYTES);
+                if is_placeholder {
+                    continue;
+                }
+
+                let has_deco = cell.style.underline || cell.style.strike;
+                if cell.width == 0 && !has_deco {
+                    continue;
+                }
+
+                let (fg_r, fg_g, fg_b) = cell.style.colors().0;
+                let fg_rgba = [fg_r, fg_g, fg_b, 255];
+
+                if has_deco {
+                    if cell.style.underline {
+                        let (ur, ug, ub) = if cell.style.ul == crate::grid::Color::Default {
+                            (fg_r, fg_g, fg_b)
+                        } else {
+                            crate::grid::rgb(cell.style.ul, true)
+                        };
+                        push_color_quad(
+                            &mut self.deco_verts,
+                            px,
+                            py + ch - 3.,
+                            cw,
+                            1.,
+                            [ur, ug, ub, 255],
                         );
                     }
-                }
-            }
-            glEnd();
-            self.draw_images(grid, 1);
-            for row in &grid.cells {
-                for cell in row {
-                    if cell.text.starts_with(crate::kitty::PLACEHOLDER)
-                        || lines(cell.text.as_str()).is_some()
-                        || cell.text.as_str() == " "
-                    {
-                        continue;
-                    }
-                    for ch in cell.text.chars() {
-                        self.glyph(ch);
+                    if cell.style.strike {
+                        push_color_quad(&mut self.deco_verts, px, py + ch / 2., cw, 1., fg_rgba);
                     }
                 }
-            }
-            glEnable(0x0de1);
-            glBindTexture(0x0de1, self.texture);
-            glBegin(7);
-            for (y, row) in grid.cells.iter().enumerate() {
-                for (x, cell) in row.iter().enumerate() {
-                    if cell.width == 0 || cell.text.starts_with(crate::kitty::PLACEHOLDER) {
-                        continue;
-                    }
-                    let (r, g, b) = cell.style.colors().0;
-                    glColor4ub(r, g, b, 255);
-                    if lines(cell.text.as_str()).is_some() || cell.text.as_str() == " " {
-                        continue;
-                    }
-                    for ch in cell.text.chars() {
-                        if let Some(&glyph) = self.glyphs.get(&ch) {
-                            let px = x as f32 * self.cell_w as f32 + glyph.left;
-                            let py = y as f32 * self.cell_h as f32 + 16.0 - glyph.top;
-                            textured_quad(px, py, glyph, cell.style.italic);
-                            if cell.style.bold {
-                                textured_quad(px + 1.0, py, glyph, cell.style.italic);
-                            }
+
+                if cell.width == 0 || bytes.is_empty() || bytes == b" " {
+                    continue;
+                }
+
+                if bytes.len() == 1 && bytes[0] < 128 {
+                    let b = bytes[0] as usize;
+                    let g = if self.ascii_loaded[b] {
+                        self.ascii_glyphs[b]
+                    } else {
+                        self.glyph(bytes[0] as char)
+                    };
+                    if let Some(glyph) = g {
+                        let gx = px + glyph.left;
+                        let gy = py + 16.0 - glyph.top;
+                        push_tex_quad(
+                            &mut self.glyph_verts,
+                            gx,
+                            gy,
+                            glyph,
+                            cell.style.italic,
+                            fg_rgba,
+                        );
+                        if cell.style.bold {
+                            push_tex_quad(
+                                &mut self.glyph_verts,
+                                gx + 1.0,
+                                gy,
+                                glyph,
+                                cell.style.italic,
+                                fg_rgba,
+                            );
                         }
                     }
+                    continue;
                 }
-            }
-            glEnd();
-            glDisable(0x0de1);
-            glBegin(7);
-            for (y, row) in grid.cells.iter().enumerate() {
-                for (x, cell) in row.iter().enumerate() {
-                    if cell.text.starts_with(crate::kitty::PLACEHOLDER) {
-                        continue;
-                    }
-                    let (r, g, b) = cell.style.colors().0;
-                    let px = (x as i32 * self.cell_w) as f32;
-                    let py = (y as i32 * self.cell_h) as f32;
-                    let w = self.cell_w as f32;
-                    let h = self.cell_h as f32;
-                    if cell.style.underline || cell.style.strike {
-                        if cell.style.underline {
-                            let (ur, ug, ub) = if cell.style.ul == crate::grid::Color::Default {
-                                (r, g, b)
+
+                if let Some(mask) = lines(cell.text.as_str()) {
+                    let cx = px + cw / 2.;
+                    let cy = py + ch / 2.;
+                    match mask {
+                        16 => push_color_quad(&mut self.deco_verts, px, py, cw, ch, fg_rgba),
+                        17 => push_color_quad(&mut self.deco_verts, px, py, cw, ch / 2., fg_rgba),
+                        18 => push_color_quad(&mut self.deco_verts, px, cy, cw, ch / 2., fg_rgba),
+                        19 => push_color_quad(&mut self.deco_verts, px, py, cw / 2., ch, fg_rgba),
+                        20 => push_color_quad(&mut self.deco_verts, cx, py, cw / 2., ch, fg_rgba),
+                        21 | 22 => {
+                            let (a, b) = if mask == 21 {
+                                (px, px + cw)
                             } else {
-                                crate::grid::rgb(cell.style.ul, true)
+                                (px + cw, px)
                             };
-                            glColor4ub(ur, ug, ub, 255);
-                            quad(px, py + h - 3., w, 1.);
+                            self.deco_verts.extend_from_slice(&[
+                                ColorVert {
+                                    x: a,
+                                    y: py,
+                                    rgba: fg_rgba,
+                                },
+                                ColorVert {
+                                    x: b,
+                                    y: cy,
+                                    rgba: fg_rgba,
+                                },
+                                ColorVert {
+                                    x: b,
+                                    y: cy,
+                                    rgba: fg_rgba,
+                                },
+                                ColorVert {
+                                    x: a,
+                                    y: py + ch,
+                                    rgba: fg_rgba,
+                                },
+                            ]);
                         }
-                        if cell.style.strike {
-                            glColor4ub(r, g, b, 255);
-                            quad(px, py + h / 2., w, 1.)
+                        _ => {
+                            if mask & 1 != 0 {
+                                push_color_quad(
+                                    &mut self.deco_verts,
+                                    px,
+                                    cy,
+                                    cw / 2. + 1.,
+                                    1.,
+                                    fg_rgba,
+                                );
+                            }
+                            if mask & 2 != 0 {
+                                push_color_quad(&mut self.deco_verts, cx, cy, cw / 2., 1., fg_rgba);
+                            }
+                            if mask & 4 != 0 {
+                                push_color_quad(
+                                    &mut self.deco_verts,
+                                    cx,
+                                    py,
+                                    1.,
+                                    ch / 2. + 1.,
+                                    fg_rgba,
+                                );
+                            }
+                            if mask & 8 != 0 {
+                                push_color_quad(&mut self.deco_verts, cx, cy, 1., ch / 2., fg_rgba);
+                            }
                         }
                     }
-                    if let Some(mask) = lines(cell.text.as_str()) {
-                        glColor4ub(r, g, b, 255);
-                        let cx = px + w / 2.;
-                        let cy = py + h / 2.;
-                        match mask {
-                            16 => quad(px, py, w, h),
-                            17 => quad(px, py, w, h / 2.),
-                            18 => quad(px, cy, w, h / 2.),
-                            19 => quad(px, py, w / 2., h),
-                            20 => quad(cx, py, w / 2., h),
-                            21 | 22 => {
-                                let (a, b) = if mask == 21 {
-                                    (px, px + w)
-                                } else {
-                                    (px + w, px)
-                                };
-                                glVertex2f(a, py);
-                                glVertex2f(b, cy);
-                                glVertex2f(b, cy);
-                                glVertex2f(a, py + h);
-                            }
-                            _ => {}
-                        }
-                        if mask >= 16 {
-                            continue;
-                        }
-                        if mask & 1 != 0 {
-                            quad(px, cy, w / 2. + 1., 1.)
-                        }
-                        if mask & 2 != 0 {
-                            quad(cx, cy, w / 2., 1.)
-                        }
-                        if mask & 4 != 0 {
-                            quad(cx, py, 1., h / 2. + 1.)
-                        }
-                        if mask & 8 != 0 {
-                            quad(cx, cy, 1., h / 2.)
+                    continue;
+                }
+
+                for ch_val in cell.text.chars() {
+                    if let Some(glyph) = self.glyph(ch_val) {
+                        let gx = px + glyph.left;
+                        let gy = py + 16.0 - glyph.top;
+                        push_tex_quad(
+                            &mut self.glyph_verts,
+                            gx,
+                            gy,
+                            glyph,
+                            cell.style.italic,
+                            fg_rgba,
+                        );
+                        if cell.style.bold {
+                            push_tex_quad(
+                                &mut self.glyph_verts,
+                                gx + 1.0,
+                                gy,
+                                glyph,
+                                cell.style.italic,
+                                fg_rgba,
+                            );
                         }
                     }
                 }
             }
-            glEnd();
+            if let Some((start_x, end_x, color)) = bg_run {
+                push_color_quad(&mut self.bg_verts, start_x, py, end_x - start_x, ch, color);
+            }
+        }
+
+        // SAFETY: paint has made the window context current on this thread and vertex slices live across glDrawArrays.
+        unsafe {
+            if !self.bg_verts.is_empty() {
+                glDisable(0x0de1);
+                draw_color_quads(&self.bg_verts);
+            }
+            self.draw_images(grid, 1);
+            if !self.glyph_verts.is_empty() {
+                glEnable(0x0de1);
+                glBindTexture(0x0de1, self.texture);
+                draw_tex_quads(&self.glyph_verts);
+            }
+            if !self.deco_verts.is_empty() {
+                glDisable(0x0de1);
+                draw_color_quads(&self.deco_verts);
+            }
         }
     }
     fn paint(&mut self, grid: &Grid) {
@@ -909,29 +1071,103 @@ impl Renderer {
         }
     }
 }
+#[inline(always)]
+fn push_color_quad(verts: &mut Vec<ColorVert>, x: f32, y: f32, w: f32, h: f32, rgba: [u8; 4]) {
+    verts.extend_from_slice(&[
+        ColorVert { x, y, rgba },
+        ColorVert { x: x + w, y, rgba },
+        ColorVert {
+            x: x + w,
+            y: y + h,
+            rgba,
+        },
+        ColorVert { x, y: y + h, rgba },
+    ]);
+}
+#[inline(always)]
+fn push_tex_quad(verts: &mut Vec<TexVert>, x: f32, y: f32, g: Glyph, italic: bool, rgba: [u8; 4]) {
+    let slant = if italic { g.h * 0.18 } else { 0. };
+    verts.extend_from_slice(&[
+        TexVert {
+            x: x + slant,
+            y,
+            u: g.u0,
+            v: g.v0,
+            rgba,
+        },
+        TexVert {
+            x: x + slant + g.w,
+            y,
+            u: g.u1,
+            v: g.v0,
+            rgba,
+        },
+        TexVert {
+            x: x + g.w,
+            y: y + g.h,
+            u: g.u1,
+            v: g.v1,
+            rgba,
+        },
+        TexVert {
+            x,
+            y: y + g.h,
+            u: g.u0,
+            v: g.v1,
+            rgba,
+        },
+    ]);
+}
+unsafe fn draw_color_quads(verts: &[ColorVert]) {
+    let stride = std::mem::size_of::<ColorVert>() as c_int;
+    let base = verts.as_ptr().cast::<u8>();
+    unsafe {
+        glEnableClientState(0x8074);
+        glEnableClientState(0x8076);
+        glVertexPointer(2, 0x1406, stride, base.cast());
+        glColorPointer(
+            4,
+            0x1401,
+            stride,
+            base.add(std::mem::offset_of!(ColorVert, rgba)).cast(),
+        );
+        glDrawArrays(7, 0, verts.len() as c_int);
+        glDisableClientState(0x8076);
+        glDisableClientState(0x8074);
+    }
+}
+unsafe fn draw_tex_quads(verts: &[TexVert]) {
+    let stride = std::mem::size_of::<TexVert>() as c_int;
+    let base = verts.as_ptr().cast::<u8>();
+    unsafe {
+        glEnableClientState(0x8074);
+        glEnableClientState(0x8078);
+        glEnableClientState(0x8076);
+        glVertexPointer(2, 0x1406, stride, base.cast());
+        glTexCoordPointer(
+            2,
+            0x1406,
+            stride,
+            base.add(std::mem::offset_of!(TexVert, u)).cast(),
+        );
+        glColorPointer(
+            4,
+            0x1401,
+            stride,
+            base.add(std::mem::offset_of!(TexVert, rgba)).cast(),
+        );
+        glDrawArrays(7, 0, verts.len() as c_int);
+        glDisableClientState(0x8076);
+        glDisableClientState(0x8078);
+        glDisableClientState(0x8074);
+    }
+}
 unsafe fn quad(x: f32, y: f32, w: f32, h: f32) {
     unsafe {
         glVertex2f(x, y);
         glVertex2f(x + w, y);
         glVertex2f(x + w, y + h);
         glVertex2f(x, y + h);
-    }
-}
-unsafe fn textured_quad(x: f32, y: f32, g: Glyph, italic: bool) {
-    let slant = if italic { g.h * 0.18 } else { 0. };
-    unsafe {
-        let s = g.x / 1024.0;
-        let t = g.y / 1024.0;
-        let u = (g.x + g.w) / 1024.0;
-        let v = (g.y + g.h) / 1024.0;
-        glTexCoord2f(s, t);
-        glVertex2f(x + slant, y);
-        glTexCoord2f(u, t);
-        glVertex2f(x + slant + g.w, y);
-        glTexCoord2f(u, v);
-        glVertex2f(x + g.w, y + g.h);
-        glTexCoord2f(s, v);
-        glVertex2f(x, y + g.h);
     }
 }
 unsafe fn error() -> String {
@@ -1557,4 +1793,400 @@ fn sdl_key_events_to_pty() {
         text.contains("1b 5b 31 3b 33 44"),
         "expected ESC[1;3D hex dump from PTY, got: {text:?}"
     );
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Requires SDL offscreen GL; run with --release -- --ignored --nocapture"]
+fn perf_bottlenecks() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::time::{Duration, Instant};
+    unsafe extern "C" {
+        fn glFinish();
+    }
+
+    fn median(mut v: Vec<Duration>) -> Duration {
+        v.sort_unstable();
+        v[v.len() / 2]
+    }
+
+    let mut renderer = Renderer::new().unwrap();
+
+    // --- 1. Synthetic Sixel (960x580, 64-color gradient + runs, like tuiland sixel) ---
+    let mut sixel_frames = Vec::new();
+    for frame in 0..6usize {
+        let mut s = String::with_capacity(400_000);
+        s.push_str("\x1b[?2026h\x1b[H\x1bP0;1;0q\"1;1;960;580");
+        for i in 0..64 {
+            let r = (i * 100 / 63).min(100);
+            let g = ((i * 37 + frame * 7) % 101).min(100);
+            let b = (100 - r).min(100);
+            s.push_str(&format!("#{i};2;{r};{g};{b}"));
+        }
+        for band in 0..(580 / 6) {
+            for pass in 0..4 {
+                let c = (band + pass * 16 + frame) % 64;
+                s.push_str(&format!("#{c}"));
+                let mut x = 0;
+                while x < 960 {
+                    let run = 4 + ((x + band + pass) % 12);
+                    let n = run.min(960 - x);
+                    let ch = (63 + ((x + band + pass + frame) % 63) as u8) as char;
+                    if n > 3 {
+                        s.push_str(&format!("!{n}{ch}"));
+                    } else {
+                        for _ in 0..n {
+                            s.push(ch);
+                        }
+                    }
+                    x += n;
+                }
+                if pass < 3 {
+                    s.push('$');
+                }
+            }
+            s.push('-');
+        }
+        s.push_str("\x1b\\\x1b[?2026l");
+        sixel_frames.push(s.into_bytes());
+    }
+
+    // --- 2. Synthetic Kitty PNG 8-tile 960x600 (chunked 4096B, like tuiland kitty-direct) ---
+    let mut kitty_png_frames = Vec::new();
+    let mut kitty_rgb_frames = Vec::new();
+    let mut next_id = 100u32;
+    for frame in 0..6usize {
+        let mut png_seq = Vec::with_capacity(512_000);
+        let mut rgb_seq = Vec::with_capacity(2_600_000);
+        png_seq.extend_from_slice(b"\x1b[?2026h");
+        rgb_seq.extend_from_slice(b"\x1b[?2026h");
+        for tile in 0..8usize {
+            let h = if tile == 7 { 40 } else { 80 };
+            let w = 960usize;
+            let mut rgb = vec![0u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = (y * w + x) * 3;
+                    rgb[idx] = ((x / 4 + frame * 11) & 255) as u8;
+                    rgb[idx + 1] = (((tile * 80 + y) / 3) & 255) as u8;
+                    rgb[idx + 2] = (((x + y + frame * 17) / 2) & 255) as u8;
+                }
+            }
+            let mut png_bytes = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut png_bytes, w as u32, h as u32);
+                enc.set_color(png::ColorType::Rgb);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.set_compression(png::Compression::Fast);
+                enc.write_header().unwrap().write_image_data(&rgb).unwrap();
+            }
+            let id = next_id;
+            next_id += 1;
+            let b64 = STANDARD.encode(&png_bytes);
+            let mut chunks = b64.as_bytes().chunks(4096).peekable();
+            let mut first = true;
+            while let Some(chunk) = chunks.next() {
+                let more = u8::from(chunks.peek().is_some());
+                if first {
+                    png_seq.extend_from_slice(
+                        format!("\x1b_Ga=t,t=d,f=100,i={id},q=2,m={more};").as_bytes(),
+                    );
+                    first = false;
+                } else {
+                    png_seq.extend_from_slice(format!("\x1b_Gm={more};").as_bytes());
+                }
+                png_seq.extend_from_slice(chunk);
+                png_seq.extend_from_slice(b"\x1b\\");
+            }
+            png_seq.extend_from_slice(
+                format!("\x1b[{};1H\x1b_Ga=p,i={id},p=1,C=1,q=2\x1b\\", tile * 4 + 1).as_bytes(),
+            );
+            if frame > 0 {
+                png_seq
+                    .extend_from_slice(format!("\x1b_Ga=d,d=I,i={},q=2\x1b\\", id - 8).as_bytes());
+            }
+
+            // Raw RGB f=24 variant (single tile per frame for fair comparison).
+            if tile == 0 {
+                let b64_rgb = STANDARD.encode(&rgb);
+                let mut chunks = b64_rgb.as_bytes().chunks(4096).peekable();
+                let mut first = true;
+                while let Some(chunk) = chunks.next() {
+                    let more = u8::from(chunks.peek().is_some());
+                    if first {
+                        rgb_seq.extend_from_slice(
+                            format!("\x1b_Ga=T,t=d,f=24,s={w},v={h},i={id},p=1,C=1,q=2,m={more};")
+                                .as_bytes(),
+                        );
+                        first = false;
+                    } else {
+                        rgb_seq.extend_from_slice(format!("\x1b_Gm={more};").as_bytes());
+                    }
+                    rgb_seq.extend_from_slice(chunk);
+                    rgb_seq.extend_from_slice(b"\x1b\\");
+                }
+            }
+        }
+        png_seq.extend_from_slice(b"\x1b[?2026l");
+        rgb_seq.extend_from_slice(b"\x1b[?2026l");
+        kitty_png_frames.push(png_seq);
+        kitty_rgb_frames.push(rgb_seq);
+    }
+
+    let bench_frames = |label: &str, frames: &[Vec<u8>], renderer: &mut Renderer| {
+        let mut parse_runs = Vec::new();
+        let mut snap_runs = Vec::new();
+        let mut paint_runs = Vec::new();
+        let mut total_runs = Vec::new();
+        let count = frames.len() as u32;
+        for run in 0..7 {
+            let mut term = crate::terminal::Terminal::new(96, 30, 0);
+            let mut snap = Grid::new(96, 30, 0);
+            let mut replies = Vec::new();
+            let mut t_parse = Duration::ZERO;
+            let mut t_snap = Duration::ZERO;
+            let mut t_paint = Duration::ZERO;
+            for frame in frames {
+                let t0 = Instant::now();
+                for chunk in frame.chunks(65536) {
+                    term.feed(chunk, &mut replies);
+                }
+                let t1 = Instant::now();
+                term.grid.visible_snapshot_into(&mut snap);
+                let t2 = Instant::now();
+                renderer.paint(&snap);
+                // SAFETY: renderer owns the current GL context.
+                unsafe { glFinish() }
+                let t3 = Instant::now();
+                t_parse += t1 - t0;
+                t_snap += t2 - t1;
+                t_paint += t3 - t2;
+            }
+            if run > 0 {
+                parse_runs.push(t_parse / count);
+                snap_runs.push(t_snap / count);
+                paint_runs.push(t_paint / count);
+                total_runs.push((t_parse + t_snap + t_paint) / count);
+            }
+        }
+        let p = median(parse_runs);
+        let s = median(snap_runs);
+        let g = median(paint_runs);
+        let tot = median(total_runs);
+        eprintln!(
+            "[PERF] {label:<22} | parse: {:>8.1?} | snap: {:>7.1?} | paint+GL: {:>8.1?} | total: {:>8.1?} ({:.0} FPS)",
+            p,
+            s,
+            g,
+            tot,
+            1.0 / tot.as_secs_f64()
+        );
+    };
+
+    bench_frames("sixel_synth (960x580)", &sixel_frames, &mut renderer);
+    bench_frames("kitty_png8 (960x600)", &kitty_png_frames, &mut renderer);
+    bench_frames("kitty_rgb1 (960x80)", &kitty_rgb_frames, &mut renderer);
+
+    // Optional real capture from KT_FRAMES if present.
+    if let Some(dir) = std::env::var_os("KT_FRAMES") {
+        let dir = std::path::PathBuf::from(dir);
+        for (name, file) in [("kitty_cap", "kitty.frames"), ("sixel_cap", "sixel.frames")] {
+            if let Ok(input) = std::fs::read(dir.join(file)) {
+                let end = b"\x1b[?2026l";
+                let mut frames = Vec::new();
+                let mut rest = &input[..];
+                while let Some(i) = rest.windows(end.len()).position(|s| s == end) {
+                    let (f, tail) = rest.split_at(i + end.len());
+                    frames.push(f.to_vec());
+                    rest = tail;
+                }
+                if !frames.is_empty() {
+                    bench_frames(name, &frames, &mut renderer);
+                }
+            }
+        }
+        // Breakdown of Kitty PNG decode stages on real capture frame 0.
+        if let Ok(input) = std::fs::read(dir.join("kitty.frames"))
+            && let Some(end) = input.windows(8).position(|w| w == b"\x1b[?2026l")
+        {
+            let frame0 = &input[..end];
+            // Collect per-image base64 payloads from frame 0.
+            let mut b64_images: Vec<Vec<u8>> = Vec::new();
+            let mut cur = Vec::new();
+            let mut rest = frame0;
+            while let Some(pos) = rest.windows(3).position(|w| w == b"\x1b_G") {
+                rest = &rest[pos + 3..];
+                let Some(st) = rest.windows(2).position(|w| w == b"\x1b\\") else {
+                    break;
+                };
+                let apc = &rest[..st];
+                rest = &rest[st + 2..];
+                let mut parts = apc.splitn(2, |&b| b == b';');
+                let hdr = std::str::from_utf8(parts.next().unwrap_or_default()).unwrap_or("");
+                let body = parts.next().unwrap_or_default();
+                if hdr.contains("a=t") {
+                    cur.clear();
+                }
+                if hdr.contains("a=t") || hdr.contains("m=") {
+                    cur.extend_from_slice(body);
+                    if !hdr.contains("m=1") && !cur.is_empty() {
+                        b64_images.push(std::mem::take(&mut cur));
+                    }
+                }
+            }
+            let mut t_b64 = Duration::ZERO;
+            let mut t_png = Duration::ZERO;
+            let mut png_blobs = Vec::with_capacity(b64_images.len());
+            let iters = 20u32;
+            for _ in 0..iters {
+                png_blobs.clear();
+                let t0 = Instant::now();
+                for b64 in &b64_images {
+                    png_blobs.push(STANDARD.decode(b64).unwrap());
+                }
+                t_b64 += t0.elapsed();
+                let t1 = Instant::now();
+                for blob in &png_blobs {
+                    let mut d = png::Decoder::new(std::io::Cursor::new(blob.as_slice()));
+                    d.set_transformations(png::Transformations::normalize_to_color8());
+                    let mut reader = d.read_info().unwrap();
+                    let mut out = vec![0u8; reader.output_buffer_size().unwrap()];
+                    let _ = reader.next_frame(&mut out).unwrap();
+                }
+                t_png += t1.elapsed();
+            }
+            eprintln!(
+                "[PERF] kitty_cap_breakdown    | tiles: {} | base64: {:>7.1?} | png: {:>7.1?}",
+                b64_images.len(),
+                t_b64 / iters,
+                t_png / iters
+            );
+        }
+    }
+
+    // --- 3. Unicode placeholder full-screen resolution (96x30 = 2880 cells) ---
+    {
+        use crate::kitty::{PLACEHOLDER, diacritic_char};
+        let mut term = crate::terminal::Terminal::new(96, 30, 0);
+        let mut replies = Vec::new();
+        let b64 = STANDARD.encode([255, 128, 64]);
+        let mut seq = format!(
+            "\x1b_Ga=t,f=24,i=5,s=1,v=1,q=2;{b64}\x1b\\\x1b_Ga=p,U=1,i=5,p=1,c=96,r=30,q=2\x1b\\"
+        );
+        for row in 0..30 {
+            seq.push_str(&format!(
+                "\x1b[{};1H\x1b[38;5;5;58;5;1m{PLACEHOLDER}{}{}",
+                row + 1,
+                diacritic_char(row),
+                diacritic_char(0)
+            ));
+            for _ in 1..96 {
+                seq.push(PLACEHOLDER);
+            }
+        }
+        term.feed(seq.as_bytes(), &mut replies);
+        let mut snap_runs = Vec::new();
+        let mut paint_runs = Vec::new();
+        for run in 0..21 {
+            let t0 = Instant::now();
+            let snap = term.grid.visible_snapshot();
+            let t1 = Instant::now();
+            renderer.paint(&snap);
+            // SAFETY: renderer owns the current GL context.
+            unsafe { glFinish() }
+            let t2 = Instant::now();
+            if run > 0 {
+                snap_runs.push(t1 - t0);
+                paint_runs.push(t2 - t1);
+            }
+        }
+        eprintln!(
+            "[PERF] {:<22} | snap+resolve: {:>8.1?} | paint+GL: {:>8.1?}",
+            "unicode_ph (96x30)",
+            median(snap_runs),
+            median(paint_runs)
+        );
+    }
+
+    // --- 4. Dense TUI text throughput & rendering ---
+    {
+        let mut plain_stream = Vec::with_capacity(4 * 1024 * 1024);
+        let line =
+            b"0123456789abcdef ABCDEFGHIJKLMNOPQRSTUVWXYZ kitanitty fast terminal benchmark!\r\n";
+        while plain_stream.len() < 4 * 1024 * 1024 {
+            plain_stream.extend_from_slice(line);
+        }
+        let mut sgr_stream = Vec::with_capacity(4 * 1024 * 1024);
+        let sgr_line =
+            b"\x1b[38;2;255;128;64;48;2;20;24;32mINFO\x1b[0m [kitanitty] rendering frame 12345 ok\r\n";
+        while sgr_stream.len() < 4 * 1024 * 1024 {
+            sgr_stream.extend_from_slice(sgr_line);
+        }
+        for (label, stream) in [
+            ("vt_plain_4MiB", &plain_stream),
+            ("vt_sgr_4MiB", &sgr_stream),
+        ] {
+            let mut runs = Vec::new();
+            for run in 0..7 {
+                let mut term = crate::terminal::Terminal::new(96, 30, 1000);
+                let mut replies = Vec::new();
+                let t0 = Instant::now();
+                for chunk in stream.chunks(65536) {
+                    term.feed(chunk, &mut replies);
+                }
+                let dt = t0.elapsed();
+                if run > 0 {
+                    runs.push(dt);
+                }
+            }
+            let dt = median(runs);
+            let mbps = (stream.len() as f64 / (1024.0 * 1024.0)) / dt.as_secs_f64();
+            eprintln!(
+                "[PERF] {label:<22} | time: {:>8.2?} | throughput: {:>7.1} MiB/s",
+                dt, mbps
+            );
+        }
+
+        // Dense 96x30 colored text screen rendering benchmark.
+        let mut term = crate::terminal::Terminal::new(96, 30, 0);
+        let mut replies = Vec::new();
+        for row in 0..30 {
+            let s = format!(
+                "\x1b[{};1H\x1b[38;2;{};{};200;48;2;24;28;36m",
+                row + 1,
+                (row * 8) % 255,
+                255 - (row * 7) % 255
+            );
+            term.feed(s.as_bytes(), &mut replies);
+            let body =
+                "kitanitty-fast-terminal-0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ-box│─┌┐└┘-end!    ";
+            term.feed(&body.as_bytes()[..96.min(body.len())], &mut replies);
+        }
+        let mut snap_runs = Vec::new();
+        let mut paint_runs = Vec::new();
+        for run in 0..21 {
+            let t0 = Instant::now();
+            let snap = term.grid.visible_snapshot();
+            let t1 = Instant::now();
+            renderer.paint(&snap);
+            // SAFETY: renderer owns the current GL context.
+            unsafe { glFinish() }
+            let t2 = Instant::now();
+            if run > 0 {
+                snap_runs.push(t1 - t0);
+                paint_runs.push(t2 - t1);
+            }
+        }
+        let s = median(snap_runs);
+        let g = median(paint_runs);
+        let tot = s + g;
+        eprintln!(
+            "[PERF] {:<22} | snap: {:>8.1?} | paint+GL: {:>8.1?} | total: {:>8.1?} ({:.0} FPS)",
+            "dense_text (96x30)",
+            s,
+            g,
+            tot,
+            1.0 / tot.as_secs_f64()
+        );
+    }
 }

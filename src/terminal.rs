@@ -100,6 +100,59 @@ impl Terminal {
         let mut update = Update::Unchanged;
         let mut rest = bytes;
         while !rest.is_empty() {
+            // Fast path for Ground state: bulk-write ASCII runs and inline CR/LF/CSI SGR.
+            if matches!(self.state, State::Ground)
+                && self.utf8.is_empty()
+                && !self.insert
+                && !self.line_sets[self.active_set]
+            {
+                let b0 = rest[0];
+                if (0x20..=0x7e).contains(&b0) {
+                    let mut n = 1;
+                    // SWAR scan: check 8 bytes at a time for printable ASCII (0x20..=0x7e).
+                    while n + 8 <= rest.len() {
+                        let word = u64::from_ne_bytes(rest[n..n + 8].try_into().unwrap());
+                        let low = word.wrapping_sub(0x2020_2020_2020_2020);
+                        let high = word.wrapping_add(0x0101_0101_0101_0101);
+                        if ((word | low | high) & 0x8080_8080_8080_8080) != 0 {
+                            break;
+                        }
+                        n += 8;
+                    }
+                    while n < rest.len() && (0x20..=0x7e).contains(&rest[n]) {
+                        n += 1;
+                    }
+                    self.grid.put_ascii(&rest[..n], self.style);
+                    self.last = Some(rest[n - 1] as char);
+                    update = Update::Pending;
+                    rest = &rest[n..];
+                    // Handle immediate CRLF or LF without re-entering byte().
+                    if rest.starts_with(b"\r\n") {
+                        self.grid.cursor_x = 0;
+                        self.grid.linefeed();
+                        rest = &rest[2..];
+                    } else if rest.first() == Some(&b'\n') {
+                        self.grid.linefeed();
+                        rest = &rest[1..];
+                    }
+                    continue;
+                }
+                // Fast path for plain CSI SGR (`ESC [ <digits/;> m`) in Ground state.
+                if b0 == 0x1b && rest.len() >= 3 && rest[1] == b'[' {
+                    let mut j = 2;
+                    let limit = rest.len().min(2 + 64);
+                    while j < limit && (rest[j].is_ascii_digit() || rest[j] == b';') {
+                        j += 1;
+                    }
+                    if j < limit && rest[j] == b'm' {
+                        self.sgr_fast(&rest[2..j]);
+                        self.grid.erase_bg = self.style.bg;
+                        update = Update::Pending;
+                        rest = &rest[j + 1..];
+                        continue;
+                    }
+                }
+            }
             // Image payloads contain no escape bytes before ST. Keep one extra
             // byte on overflow so that truncated strings are never decoded.
             if matches!(self.state, State::Dcs | State::Apc) {
@@ -568,6 +621,7 @@ impl Terminal {
                 self.grid.cells[self.grid.cursor_y][x..x + count]
                     .fill(crate::grid::Cell::blank(self.style.bg));
                 self.grid.dirty[self.grid.cursor_y] = true;
+                self.grid.cell_version = self.grid.cell_version.wrapping_add(1);
             }
             b'L' => self.grid.insert_lines(n(0, 1)),
             b'M' => self.grid.delete_lines(n(0, 1)),
@@ -662,6 +716,87 @@ impl Terminal {
             2004 => self.bracketed_paste = enabled,
             2026 => self.synchronized = enabled,
             _ => {}
+        }
+    }
+    #[inline]
+    fn sgr_fast(&mut self, raw: &[u8]) {
+        if raw.is_empty() || raw == b"0" {
+            self.style = Style::default();
+            return;
+        }
+        let mut i = 0;
+        let next_num = |raw: &[u8], i: &mut usize| -> Option<usize> {
+            if *i > raw.len() {
+                return None;
+            }
+            let mut n = 0usize;
+            while *i < raw.len() {
+                let b = raw[*i];
+                *i += 1;
+                if b == b';' {
+                    return Some(n);
+                }
+                n = n.saturating_mul(10).saturating_add((b - b'0') as usize);
+            }
+            *i = raw.len() + 1;
+            Some(n)
+        };
+        while let Some(v) = next_num(raw, &mut i) {
+            match v {
+                0 => self.style = Style::default(),
+                1 => self.style.bold = true,
+                2 => self.style.dim = true,
+                3 => self.style.italic = true,
+                4 => self.style.underline = true,
+                7 => self.style.inverse = true,
+                8 => self.style.hidden = true,
+                9 => self.style.strike = true,
+                22 => {
+                    self.style.bold = false;
+                    self.style.dim = false;
+                }
+                23 => self.style.italic = false,
+                24 => self.style.underline = false,
+                27 => self.style.inverse = false,
+                28 => self.style.hidden = false,
+                29 => self.style.strike = false,
+                30..=37 => self.style.fg = Color::Indexed((v - 30) as u8),
+                40..=47 => self.style.bg = Color::Indexed((v - 40) as u8),
+                90..=97 => self.style.fg = Color::Indexed((v - 90 + 8) as u8),
+                100..=107 => self.style.bg = Color::Indexed((v - 100 + 8) as u8),
+                39 => self.style.fg = Color::Default,
+                49 => self.style.bg = Color::Default,
+                59 => self.style.ul = Color::Default,
+                38 | 48 | 58 => {
+                    let color = match next_num(raw, &mut i) {
+                        Some(5) => next_num(raw, &mut i).map(|n| Color::Indexed(n.min(255) as u8)),
+                        Some(2) => {
+                            if let (Some(r), Some(g), Some(b)) = (
+                                next_num(raw, &mut i),
+                                next_num(raw, &mut i),
+                                next_num(raw, &mut i),
+                            ) {
+                                Some(Color::Rgb(
+                                    r.min(255) as u8,
+                                    g.min(255) as u8,
+                                    b.min(255) as u8,
+                                ))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(c) = color {
+                        match v {
+                            38 => self.style.fg = c,
+                            48 => self.style.bg = c,
+                            _ => self.style.ul = c,
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
     fn sgr(&mut self, values: &[usize]) {

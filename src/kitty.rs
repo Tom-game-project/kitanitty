@@ -9,7 +9,9 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(test)]
 pub const PLACEHOLDER: char = '\u{10eeee}';
+pub const PLACEHOLDER_BYTES: &[u8] = &[0xf4, 0x8e, 0xbb, 0xae];
 pub const MAX_VIRTUAL: usize = 1024;
 
 // Kitty graphics protocol Unicode placeholder diacritics (rowcolumn-diacritics.txt).
@@ -127,15 +129,85 @@ fn crop(image: &Image, c: &Command) -> Option<(usize, usize, [f32; 4])> {
     let v1 = (c.y + ch) as f32 / image.h as f32;
     Some((cw, ch, [u0, v0, u1, v1]))
 }
-fn decode(c: &Command, encoded: &[u8]) -> Option<Arc<Image>> {
-    let mut raw = STANDARD.decode(encoded).ok()?;
+
+// Fast PNG IHDR peek for 8-bit RGB (color_type=2) or RGBA (color_type=6).
+fn png_fast_ihdr(raw: &[u8]) -> Option<(usize, usize, bool)> {
+    if raw.len() < 33 || &raw[0..8] != b"\x89PNG\r\n\x1a\n" || &raw[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes(raw[16..20].try_into().ok()?) as usize;
+    let h = u32::from_be_bytes(raw[20..24].try_into().ok()?) as usize;
+    let bit_depth = raw[24];
+    let color_type = raw[25];
+    if bit_depth != 8 || !matches!(color_type, 2 | 6) {
+        return None;
+    }
+    let _ = size(w, h)?;
+    Some((w, h, color_type == 2))
+}
+
+fn png_fast_ihdr_b64(encoded: &[u8]) -> Option<(usize, usize, bool)> {
+    if encoded.len() < 44 {
+        return None;
+    }
+    let mut hdr = [0u8; 36];
+    let n = STANDARD.decode_slice(&encoded[..44], &mut hdr).ok()?;
+    png_fast_ihdr(&hdr[..n])
+}
+
+fn decode_png_fast_rgba(raw: &[u8], w: usize, h: usize, rgb: bool) -> Option<Vec<u8>> {
+    let channels = if rgb { 3 } else { 4 };
+    let expected = w * h * channels;
+    let mut d = png::Decoder::new(Cursor::new(raw));
+    d.set_transformations(png::Transformations::IDENTITY);
+    let mut reader = d.read_info().ok()?;
+    if reader.info().width as usize != w || reader.info().height as usize != h {
+        return None;
+    }
+    let buf_size = reader.output_buffer_size()?.min(expected);
+    let mut out = take_buffer_dirty(buf_size);
+    let info = reader.next_frame(&mut out).ok()?;
+    out.truncate(info.buffer_size());
+    if out.len() != expected || info.color_type.samples() != channels {
+        return_buffer(out);
+        return None;
+    }
+    if !rgb {
+        return Some(out);
+    }
+    // Expand RGB -> RGBA in parallel on the worker thread while data is hot in L2 cache,
+    // eliminating CPU conversion on the OpenGL render thread.
+    let mut rgba = take_buffer_dirty(w * h * 4);
+    let dst = rgba.as_chunks_mut::<4>().0;
+    let src = out.as_chunks::<3>().0;
+    for (d, &[r, g, b]) in dst.iter_mut().zip(src) {
+        *d = [r, g, b, 255];
+    }
+    return_buffer(out);
+    Some(rgba)
+}
+
+fn decode_b64_to_buf(encoded: &[u8]) -> Option<Vec<u8>> {
+    let cap = encoded.len() / 4 * 3 + 4;
+    let mut raw = take_buffer_dirty(cap);
+    raw.clear();
+    if STANDARD.decode_vec(encoded, &mut raw).is_err() {
+        return_buffer(raw);
+        return None;
+    }
+    Some(raw)
+}
+
+fn decode_sync(c: &Command, encoded: &[u8]) -> Option<Arc<Image>> {
+    let mut raw = decode_b64_to_buf(encoded)?;
     if c.compressed {
         let mut dst = Vec::new();
-        flate2::read::ZlibDecoder::new(&raw[..])
+        let ok = flate2::read::ZlibDecoder::new(&raw[..])
             .take(LIMIT as u64 + 1)
             .read_to_end(&mut dst)
-            .ok()?;
-        if dst.len() > LIMIT {
+            .is_ok();
+        return_buffer(raw);
+        if !ok || dst.len() > LIMIT {
             return None;
         }
         raw = dst;
@@ -143,36 +215,53 @@ fn decode(c: &Command, encoded: &[u8]) -> Option<Arc<Image>> {
     let (mut w, mut h) = (c.w, c.h);
     let channels = match c.format {
         100 => {
-            let mut d = png::Decoder::new(Cursor::new(raw));
-            d.set_transformations(png::Transformations::normalize_to_color8());
+            let mut d = png::Decoder::new(Cursor::new(raw.as_slice()));
+            if png_fast_ihdr(&raw).is_some() {
+                d.set_transformations(png::Transformations::IDENTITY);
+            } else {
+                d.set_transformations(png::Transformations::normalize_to_color8());
+            }
             let mut reader = d.read_info().ok()?;
             w = reader.info().width as usize;
             h = reader.info().height as usize;
             let len = size(w, h)?;
-            raw = vec![0; reader.output_buffer_size()?.min(len)];
-            let info = reader.next_frame(&mut raw).ok()?;
-            raw.truncate(info.buffer_size());
+            let buf_size = reader.output_buffer_size()?.min(len);
+            let mut out = take_buffer_dirty(buf_size);
+            let info = reader.next_frame(&mut out).ok()?;
+            out.truncate(info.buffer_size());
+            return_buffer(raw);
+            raw = out;
             info.color_type.samples()
         }
         24 => 3,
         0 | 32 => 4,
-        _ => return None,
+        _ => {
+            return_buffer(raw);
+            return None;
+        }
     };
     let len = size(w, h)?;
     if raw.len() != len / 4 * channels {
+        return_buffer(raw);
         return None;
     }
     if matches!(channels, 3 | 4) {
         return Image::new(w, h, raw);
     }
-    let mut rgba = Vec::with_capacity(len);
+    let mut rgba = take_buffer_dirty(len);
+    rgba.clear();
     for p in raw.chunks_exact(channels) {
         rgba.extend_from_slice(&match *p {
             [g] => [g, g, g, 255],
             [g, a] => [g, g, g, a],
-            _ => return None,
+            _ => {
+                return_buffer(raw);
+                return_buffer(rgba);
+                return None;
+            }
         });
     }
+    return_buffer(raw);
     Image::new(w, h, rgba)
 }
 impl Kitty {
@@ -190,7 +279,7 @@ impl Kitty {
         let mut c = self.pending.take().unwrap_or_default();
         if header.contains("a=") {
             c = Command::default();
-            buf.clear()
+            buf.clear();
         }
         c.more = false;
         for part in header.split(',').filter(|s| !s.is_empty()) {
@@ -221,25 +310,34 @@ impl Kitty {
             }
         }
         if buf.len() + body.len() > LIMIT * 4 / 3 + 4 {
+            return_buffer(buf);
             return None;
         }
         if c.more {
+            if buf.is_empty() && buf.capacity() < 128 << 10 {
+                // Pre-size from the buffer pool to avoid repeated reallocs on chunked frames.
+                let mut pooled = take_buffer_dirty(256 << 10);
+                pooled.clear();
+                buf = pooled;
+            }
             buf.extend_from_slice(body);
             self.pending = Some(c);
             self.encoded = buf;
             return Some(());
         }
-        let encoded = if buf.is_empty() {
-            body
+        let ok = if buf.is_empty() {
+            self.apply(g, &c, None, body).is_some()
         } else {
             buf.extend_from_slice(body);
-            &buf
+            let res = self.apply(g, &c, Some(&mut buf), &[]).is_some();
+            if buf.capacity() <= 2 << 20 {
+                buf.clear();
+                self.encoded = buf;
+            } else {
+                return_buffer(buf);
+            }
+            res
         };
-        let ok = self.apply(g, &c, encoded).is_some();
-        if buf.capacity() <= 2 << 20 {
-            buf.clear();
-            self.encoded = buf;
-        }
         if c.id != 0 && c.action != b'd' && (c.quiet == 0 || (!ok && c.quiet == 1)) {
             let _ = write!(
                 reply,
@@ -250,7 +348,13 @@ impl Kitty {
         }
         Some(())
     }
-    fn apply(&mut self, g: &mut Grid, c: &Command, buf: &[u8]) -> Option<()> {
+    fn apply(
+        &mut self,
+        g: &mut Grid,
+        c: &Command,
+        owned: Option<&mut Vec<u8>>,
+        inline: &[u8],
+    ) -> Option<()> {
         if c.action == b'd' {
             match c.delete {
                 0 | b'a' | b'A' => {
@@ -279,7 +383,31 @@ impl Kitty {
         let image = match c.action {
             b'p' => self.stored.get(&c.id)?.clone(),
             0 | b't' | b'T' | b'q' => {
-                let im = decode(c, buf)?;
+                let slice = owned.as_deref().map_or(inline, Vec::as_slice);
+                // Offload both base64 and PNG decoding for quiet PNG tiles across worker threads.
+                let im = if c.format == 100
+                    && c.quiet == 2
+                    && c.action != b'q'
+                    && !c.compressed
+                    && slice.len() >= 1024
+                    && let Some((w, h, rgb)) = png_fast_ihdr_b64(slice)
+                {
+                    let b64_owned = if let Some(buf) = owned {
+                        std::mem::take(buf)
+                    } else {
+                        slice.to_vec()
+                    };
+                    Image::new_async(w, h, false, rgb, move || {
+                        let raw = decode_b64_to_buf(&b64_owned);
+                        return_buffer(b64_owned);
+                        let raw = raw?;
+                        let res = decode_png_fast_rgba(&raw, w, h, rgb);
+                        return_buffer(raw);
+                        res
+                    })?
+                } else {
+                    decode_sync(c, slice)?
+                };
                 if c.action == b'q' {
                     return Some(());
                 }
@@ -287,8 +415,7 @@ impl Kitty {
                     self.stored.remove(&c.id);
                     self.virtuals.retain(|&(id, _), _| id != c.id);
                     if self.stored.len() >= 4096
-                        || self.stored.values().map(|i| i.pixels.len()).sum::<usize>()
-                            + im.pixels.len()
+                        || self.stored.values().map(|i| i.byte_len()).sum::<usize>() + im.byte_len()
                             > LIMIT * 2
                     {
                         return None;
@@ -411,13 +538,54 @@ impl Kitty {
             row_runs.clear();
             let mut prev: Option<(u32, u32, usize, usize, u8)> = None;
             for (x, cell) in line.iter().enumerate() {
-                let mut chars = cell.text.chars();
-                if chars.next() != Some(PLACEHOLDER) || cell.style.fg == Color::Default {
+                let bytes = cell.text.as_bytes();
+                if bytes.len() < 4
+                    || &bytes[..4] != PLACEHOLDER_BYTES
+                    || cell.style.fg == Color::Default
+                {
                     prev = None;
                     continue;
                 }
                 let low_id = color_id(cell.style.fg);
                 let pid_raw = color_id(cell.style.ul);
+                // Fast path: bare placeholder inheriting row, col+1, msb from left neighbor.
+                if bytes.len() == 4
+                    && let Some((pl, pp, pr, pc, pm)) = prev
+                    && pl == low_id
+                    && pp == pid_raw
+                {
+                    let col = pc + 1;
+                    prev = Some((low_id, pid_raw, pr, col, pm));
+                    if let Some(last) = row_runs.last_mut()
+                        && last.row0 == pr
+                        && last.x + last.cols == x
+                        && last.col0 + last.cols == col
+                        && col < last.vp.cols
+                    {
+                        last.cols += 1;
+                        continue;
+                    }
+                    let id = low_id | (u32::from(pm) << 24);
+                    if id != 0
+                        && let Some((pid, vp)) = self.lookup_virtual(id, pid_raw)
+                        && pr < vp.rows
+                        && col < vp.cols
+                    {
+                        row_runs.push(Run {
+                            id,
+                            pid,
+                            x,
+                            y,
+                            cols: 1,
+                            rows: 1,
+                            col0: col,
+                            row0: pr,
+                            vp,
+                        });
+                    }
+                    continue;
+                }
+                let mut chars = cell.text[4..].chars();
                 let mut diacs = [None; 3];
                 let mut valid = true;
                 for slot in &mut diacs {
@@ -540,7 +708,10 @@ mod tests {
         let mut r = vec![];
         for b in b"\x1b_Ga=t,i=3,f=24,s=2,v=1,m=1,q=2;/wAA\x1b\\\x1b_Gm=0;AP8A\x1b\\\x1b_Ga=p,i=3,p=1,C=1,q=2\x1b\\"{t.feed(&[*b],&mut r)}
         assert!(r.is_empty());
-        assert_eq!(t.grid.images[0].image.pixels, [255, 0, 0, 0, 255, 0]);
+        assert_eq!(
+            t.grid.images[0].image.pixels().unwrap(),
+            [255, 0, 0, 0, 255, 0]
+        );
         t.feed(b"\x1b_Ga=d,d=I,i=3\x1b\\", &mut r);
         assert!(t.grid.images.is_empty());
         assert!(t.grid.kitty.stored.is_empty());
@@ -583,7 +754,7 @@ mod tests {
         assert_eq!(t.grid.images.len(), 1);
         let p = &t.grid.images[0];
         assert_eq!((p.x, p.y, p.id), (2, 1, 2));
-        assert_eq!(p.image.pixels, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(p.image.pixels().unwrap(), [1, 2, 3, 4, 5, 6]);
         t.feed(b"\x1b[?1049l", &mut r);
         assert!(r.is_empty() && t.grid.images.is_empty() && t.grid.kitty.stored.is_empty());
     }
@@ -760,5 +931,51 @@ mod tests {
         // Delete image -> snapshot has no placements even though placeholder text remains.
         t.feed(format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\").as_bytes(), &mut r);
         assert!(t.grid.visible_snapshot().images.is_empty());
+    }
+
+    #[test]
+    fn async_large_png_matches_pixels() {
+        // Large enough PNG (>= 1024 base64 bytes) with q=2 to exercise parallel async worker decode.
+        let (w, h) = (128usize, 64usize);
+        let mut rgb = vec![0u8; w * h * 3];
+        let mut x: u32 = 0x9e37_79b9;
+        for b in &mut rgb {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (x >> 24) as u8;
+        }
+        let mut png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png, w as u32, h as u32);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&rgb).unwrap();
+        }
+        let b64 = STANDARD.encode(&png);
+        assert!(b64.len() >= 1024);
+        let mut t = Terminal::new(20, 10, 0);
+        let mut r = vec![];
+        let mut chunks = b64.as_bytes().chunks(4096).peekable();
+        let mut first = true;
+        while let Some(chunk) = chunks.next() {
+            let more = u8::from(chunks.peek().is_some());
+            let mut seq = if first {
+                first = false;
+                format!("\x1b_Ga=T,t=d,f=100,i=42,p=1,C=1,q=2,m={more};").into_bytes()
+            } else {
+                format!("\x1b_Gm={more};").into_bytes()
+            };
+            seq.extend_from_slice(chunk);
+            seq.extend_from_slice(b"\x1b\\");
+            t.feed(&seq, &mut r);
+        }
+        assert!(r.is_empty());
+        assert_eq!(t.grid.images.len(), 1);
+        let im = &t.grid.images[0].image;
+        assert!(im.opaque && !im.rgb);
+        let px = im.pixels().unwrap();
+        assert_eq!(px.len(), w * h * 4);
+        for (dst, src) in px.as_chunks::<4>().0.iter().zip(rgb.as_chunks::<3>().0) {
+            assert_eq!(*dst, [src[0], src[1], src[2], 255]);
+        }
     }
 }

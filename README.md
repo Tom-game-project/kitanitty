@@ -120,6 +120,7 @@ To replay captures, put raw Kitty and Sixel terminal output in `kitty.frames` an
 
 ```sh
 SDL_VIDEODRIVER=offscreen cargo test --release image_replay -- --ignored --nocapture
+SDL_VIDEODRIVER=offscreen cargo test --release perf_bottlenecks -- --ignored --nocapture
 SDL_VIDEODRIVER=offscreen cargo test image_replacement_pixels -- --ignored
 ```
 
