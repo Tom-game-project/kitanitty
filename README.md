@@ -52,6 +52,7 @@ kitanitty --help | --version
 - `src/config.rs`: zero-dependency `key = value` config parser, CLI flags, and color palette.
 - `src/pty.rs`: POSIX PTY creation, shell/command launch, resize, and SIGWINCH.
 - `src/io.rs`: the I/O thread. Sole reader and writer of the PTY, and publisher of the newest frame.
+- `src/quads.rs`: instanced drawing of backgrounds, glyphs and decorations.
 - `src/graphics.rs`: worker pool, bounded buffer pool, images and placements.
 - `src/sixel.rs`, `src/kitty.rs`, `src/transfer.rs`: image decoders, and file/shared memory transfers.
 - `src/terminal.rs`: byte oriented VT/ANSI state machine (including OSC 0/2/4/10/11/12/52 and focus mode 1004). Terminal state is owned by the I/O thread.
@@ -187,7 +188,7 @@ SDL_VIDEODRIVER=offscreen cargo test image_replacement_pixels -- --ignored
 
 ## Current limits
 
-Kitty supports RGB, RGBA and PNG with optional zlib compression, sent directly (`t=d`), in regular files (`t=f`, `t=t`) or, on Linux, in shared memory (`t=s`), source rectangle cropping (`x`, `y`, `w`, `h`), z-index layering, placement by ID, virtual placements (`U=1`) with Unicode placeholders (`U+10EEEE`), and deletion by ID or all. Files below `/proc`, `/sys` and `/dev` are refused, except for `/dev/shm`. Kitty keyboard protocol supports disambiguate mode (flag 1) and per-screen stack push/pop. Sixel supports RGB and HLS palette definitions, repeats and transparent backgrounds. Images are limited to 8192 pixels per axis and 64 MiB decoded. Images scroll off the visible grid without being retained in scrollback. Each published change redraws the window from cached row geometry; partial GPU updates are pending.
+Kitty supports RGB, RGBA and PNG with optional zlib compression, sent directly (`t=d`), in regular files (`t=f`, `t=t`) or, on Linux, in shared memory (`t=s`), source rectangle cropping (`x`, `y`, `w`, `h`), z-index layering, placement by ID, virtual placements (`U=1`) with Unicode placeholders (`U+10EEEE`), and deletion by ID or all. Files below `/proc`, `/sys` and `/dev` are refused, except for `/dev/shm`. Kitty keyboard protocol supports disambiguate mode (flag 1) and per-screen stack push/pop. Sixel supports RGB and HLS palette definitions, repeats and transparent backgrounds. Images are limited to 8192 pixels per axis and 64 MiB decoded. Images scroll off the visible grid without being retained in scrollback. Each published change redraws the whole window from geometry kept on the GPU; redrawing only the changed part is pending.
 
 ## License
 

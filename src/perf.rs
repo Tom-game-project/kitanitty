@@ -249,4 +249,72 @@ fn perf_suite() {
             .collect();
         b.frames(name, &mut term(), &frames, count);
     }
+    drop(b);
+    large();
+}
+
+/// Text on a window of 1920x1200, with 2.5 times the cells and 4 times the pixels of the rest.
+fn large() {
+    let renderer = Renderer::from_config(&crate::config::Config {
+        width: 1920,
+        height: 1200,
+        font_size: 13,
+        ..Default::default()
+    })
+    .unwrap();
+    let (cols, rows) = renderer.grid_dims();
+    let mut b = Bench {
+        renderer,
+        snap: Grid::new(cols, rows, 0),
+    };
+    let term = || Terminal::new(cols, rows, 1000);
+    // Every cell is filled; `style` gets the row, the column in steps of 8, and the seed.
+    let fill = |text: &str, style: &dyn Fn(usize, usize) -> String| {
+        let mut s = String::new();
+        for y in 0..rows {
+            s += &format!("\x1b[{};1H", y + 1);
+            for x in 0..cols / 8 {
+                s += &style(y, x);
+                s += text;
+            }
+        }
+        s += "\x1b[0m";
+        s.into_bytes()
+    };
+    let color = |y: usize, x: usize| format!("\x1b[3{}m", (x + y) % 7 + 1);
+    b.frames(
+        "large_full",
+        &mut term(),
+        &[fill("abcdefgh", &color), fill("ijklmnop", &color)],
+        200,
+    );
+    let mut t = term();
+    t.feed(&fill("abcdefgh", &color), &mut vec![]);
+    b.frames(
+        "large_typing",
+        &mut t,
+        &[b"\x1b[20;5Hx".to_vec(), b"\x1b[20;5Hy".to_vec()],
+        300,
+    );
+    let mut t = term();
+    t.feed(&fill("abcdefgh", &color), &mut vec![]);
+    b.frames(
+        "large_scroll",
+        &mut t,
+        &[format!("\r\n{}", "line one ".repeat(cols / 10)).into_bytes()],
+        300,
+    );
+    // Editor and TUI like: backgrounds, underlines, bold, italics and box drawing.
+    let rich = |seed: usize| {
+        fill("ab│─cdef", &move |y, x| {
+            let n = x + y + seed;
+            format!(
+                "\x1b[0;3{};4{}{}m",
+                n % 7 + 1,
+                (n + 3) % 7 + 1,
+                [";1", ";3", ";4", ""][n % 4]
+            )
+        })
+    };
+    b.frames("large_rich_full", &mut term(), &[rich(0), rich(1)], 200);
 }

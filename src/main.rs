@@ -11,6 +11,8 @@ mod kitty;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod pty;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod quads;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod render;
 mod sixel;
 mod terminal;

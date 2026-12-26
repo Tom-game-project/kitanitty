@@ -1,5 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::grid::Grid;
+use crate::quads::*;
 use std::{
     collections::{HashMap, HashSet},
     ffi::{CStr, CString, c_char, c_int, c_void},
@@ -66,9 +67,6 @@ unsafe extern "C" {
     fn glViewport(x: c_int, y: c_int, w: c_int, h: c_int);
     fn glMatrixMode(mode: u32);
     fn glLoadIdentity();
-    fn glPushMatrix();
-    fn glPopMatrix();
-    fn glScalef(x: f32, y: f32, z: f32);
     fn glOrtho(l: f64, r: f64, b: f64, t: f64, n: f64, f: f64);
     fn glClearColor(r: f32, g: f32, b: f32, a: f32);
     fn glClear(mask: u32);
@@ -107,12 +105,6 @@ unsafe extern "C" {
     );
     fn glPixelStorei(parameter: u32, value: c_int);
     fn glDeleteTextures(n: c_int, textures: *const u32);
-    fn glEnableClientState(array: u32);
-    fn glDisableClientState(array: u32);
-    fn glVertexPointer(size: c_int, ty: u32, stride: c_int, ptr: *const c_void);
-    fn glColorPointer(size: c_int, ty: u32, stride: c_int, ptr: *const c_void);
-    fn glTexCoordPointer(size: c_int, ty: u32, stride: c_int, ptr: *const c_void);
-    fn glDrawArrays(mode: u32, first: c_int, count: c_int);
 }
 #[repr(C)]
 struct FtGeneric {
@@ -199,40 +191,22 @@ struct Glyph {
     // Atlas position in texels.
     u0: i16,
     v0: i16,
-    u1: i16,
-    v1: i16,
     w: f32,
     h: f32,
     left: f32,
     top: f32,
 }
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ColorVert {
-    x: f32,
-    y: f32,
-    rgba: [u8; 4],
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct TexVert {
-    // Pixels times SUBPIXEL, and texels: 12 instead of 20 bytes to build and upload.
-    x: i16,
-    y: i16,
-    u: i16,
-    v: i16,
-    rgba: [u8; 4],
-}
-/// Glyph positions are quarter pixels, which keeps italics smooth and reaches 8191 pixels.
-const SUBPIXEL: f32 = 4.;
 /// Text geometry of a frame, row after row.
 #[derive(Default)]
 struct Geometry {
-    bg: Vec<ColorVert>,
-    glyphs: Vec<TexVert>,
-    deco: Vec<ColorVert>,
+    bg: Vec<Quad>,
+    glyphs: Vec<Quad>,
+    deco: Vec<Quad>,
 }
 impl Geometry {
+    fn layers(&self) -> [&[Quad]; 3] {
+        [&self.bg, &self.glyphs, &self.deco]
+    }
     fn lens(&self) -> [usize; 3] {
         [self.bg.len(), self.glyphs.len(), self.deco.len()]
     }
@@ -240,6 +214,23 @@ impl Geometry {
         self.bg.truncate(to[0]);
         self.glyphs.truncate(to[1]);
         self.deco.truncate(to[2]);
+    }
+    /// Put `with` in place of `start..end`.
+    fn replace(&mut self, start: [usize; 3], end: [usize; 3], with: &Self) {
+        for (i, (old, new)) in [
+            (&mut self.bg, &with.bg),
+            (&mut self.glyphs, &with.glyphs),
+            (&mut self.deco, &with.deco),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if new.len() == end[i] - start[i] {
+                old[start[i]..end[i]].copy_from_slice(new);
+            } else {
+                old.splice(start[i]..end[i], new.iter().copied());
+            }
+        }
     }
     /// Append `from[start..end]`, moved down by `shift` pixels.
     fn copy(&mut self, from: &Self, start: [usize; 3], end: [usize; 3], shift: f32) {
@@ -249,12 +240,13 @@ impl Geometry {
             .extend_from_slice(&from.glyphs[start[1]..end[1]]);
         self.deco.extend_from_slice(&from.deco[start[2]..end[2]]);
         if shift != 0. {
-            self.bg[bg..].iter_mut().for_each(|v| v.y += shift);
             let quarters = (shift * SUBPIXEL) as i16;
-            self.glyphs[glyphs..]
-                .iter_mut()
-                .for_each(|v| v.y += quarters);
-            self.deco[deco..].iter_mut().for_each(|v| v.y += shift);
+            for q in (self.bg[bg..].iter_mut())
+                .chain(&mut self.glyphs[glyphs..])
+                .chain(&mut self.deco[deco..])
+            {
+                q.y += quarters;
+            }
         }
     }
 }
@@ -432,6 +424,12 @@ pub struct Renderer {
     // Previous contents while a frame is assembled.
     old_rows: Vec<RowSpan>,
     old_geometry: Geometry,
+    middle: Geometry,
+    /// Part of the geometry that the GPU does not have yet.
+    dirty: Dirty,
+    instancer: Option<Instancer>,
+    /// Vertices for drivers without instancing.
+    expanded: Vec<Vertex>,
     #[cfg(test)]
     rebuilt_rows: usize,
     #[cfg(test)]
@@ -619,6 +617,10 @@ impl Renderer {
                 geometry: Geometry::default(),
                 old_rows: Vec::new(),
                 old_geometry: Geometry::default(),
+                middle: Geometry::default(),
+                dirty: Dirty::default(),
+                instancer: Instancer::new(),
+                expanded: Vec::new(),
                 #[cfg(test)]
                 rebuilt_rows: 0,
                 #[cfg(test)]
@@ -1017,8 +1019,6 @@ impl Renderer {
             let glyph = Glyph {
                 u0: self.atlas_x as i16,
                 v0: self.atlas_y as i16,
-                u1: (self.atlas_x + w) as i16,
-                v1: (self.atlas_y + h) as i16,
                 w: w as f32,
                 h: h as f32,
                 left: slot.bitmap_left as f32,
@@ -1266,38 +1266,62 @@ impl Renderer {
         if first == grid.rows && self.rows.len() == first {
             return;
         }
+        // Rows below the last change stay as well, and usually do not even move in memory.
+        let below = if self.rows.len() == grid.rows {
+            (self.rows.iter().zip(&grid.cells).rev())
+                .take_while(same)
+                .count()
+        } else {
+            0
+        };
+        let last = grid.rows - below;
+        let mut out = std::mem::take(&mut self.geometry);
+        let mut old = std::mem::take(&mut self.old_geometry);
+        // Everything above the first change stays where it is.
+        let cut = first.checked_sub(1).map_or([0; 3], |y| self.rows[y].end);
+        let tail = if below > 0 {
+            self.rows[last].start
+        } else {
+            out.lens()
+        };
         self.old_rows.clear();
-        self.old_rows.extend_from_slice(&self.rows);
-        self.rows.truncate(first);
+        self.old_rows
+            .extend_from_slice(&self.rows[..self.rows.len() - below]);
         // Rows move together when a region scrolls: find the distance once.
-        let moved = (first..grid.rows).find_map(|y| {
+        let moved = (first..last).find_map(|y| {
             let stamp = grid.cells[y].stamp;
             let mut old = self.old_rows[first..].iter();
             let from = old.position(|r| r.stamp == stamp)?;
             (from + first != y).then_some(from as isize + first as isize - y as isize)
         });
-        let stayed = self
-            .old_rows
-            .iter()
-            .zip(&grid.cells)
+        let stayed = (self.old_rows.iter().zip(&grid.cells))
             .skip(first)
             .any(|p| same(&p));
-        let mut out = std::mem::take(&mut self.geometry);
-        let mut old = std::mem::take(&mut self.old_geometry);
-        // Everything above the first change stays where it is.
-        let cut = first.checked_sub(1).map_or([0; 3], |y| self.rows[y].end);
         if moved.is_some() || stayed {
-            if first == 0 {
+            if first == 0 && below == 0 {
                 std::mem::swap(&mut out, &mut old);
             } else {
                 old.truncate([0; 3]);
-                old.copy(&out, cut, out.lens(), 0.);
+                old.copy(&out, cut, tail, 0.);
             }
         }
-        // Without rows to reuse, overwrite the same memory while it is still cached.
-        out.truncate(cut);
-        for (y, row) in grid.cells.iter().enumerate().skip(first) {
-            let start = out.lens();
+        // With rows below, build next to the geometry and fit the result in. Otherwise overwrite
+        // the same memory while it is still cached.
+        let mut middle = std::mem::take(&mut self.middle);
+        let (target, base) = if below > 0 {
+            middle.truncate([0; 3]);
+            (&mut middle, cut)
+        } else {
+            out.truncate(cut);
+            (&mut out, [0; 3])
+        };
+        let at = |g: &Geometry| -> [usize; 3] {
+            let lens = g.lens();
+            std::array::from_fn(|i| lens[i] + base[i])
+        };
+        for y in first..last {
+            let row = &grid.cells[y];
+            let start = at(target);
             let shifted = moved.and_then(|d| y.checked_add_signed(d));
             let found = [Some(y), shifted].into_iter().flatten().find_map(|from| {
                 let span = self.old_rows.get(from).filter(|r| r.stamp == row.stamp)?;
@@ -1306,20 +1330,48 @@ impl Renderer {
             if let Some((from, span)) = found {
                 let local = |at: [usize; 3]| std::array::from_fn(|i| at[i] - cut[i]);
                 let shift = (y as i32 - from as i32) * self.cell_h;
-                out.copy(&old, local(span.start), local(span.end), shift as f32);
+                target.copy(&old, local(span.start), local(span.end), shift as f32);
+                if shift != 0 || start != span.start {
+                    self.dirty.add(start, at(target));
+                }
             } else {
-                self.build_row(
-                    row,
-                    (self.padding + y as i32 * self.cell_h) as f32,
-                    &mut out,
-                );
+                let py = (self.padding + y as i32 * self.cell_h) as f32;
+                self.build_row(row, py, target);
+                self.dirty.add(start, at(target));
             }
-            self.rows.push(RowSpan {
+            let span = RowSpan {
                 stamp: row.stamp,
                 start,
-                end: out.lens(),
-            });
+                end: at(target),
+            };
+            if y < self.rows.len() {
+                self.rows[y] = span;
+            } else {
+                self.rows.push(span);
+            }
         }
+        self.rows.truncate(grid.rows);
+        if below > 0 {
+            let end = at(&middle);
+            out.replace(cut, tail, &middle);
+            if end != tail {
+                for span in &mut self.rows[last..] {
+                    for i in 0..3 {
+                        span.start[i] = span.start[i] - tail[i] + end[i];
+                        span.end[i] = span.end[i] - tail[i] + end[i];
+                    }
+                }
+                let moved = std::array::from_fn(|i| {
+                    if end[i] == tail[i] {
+                        usize::MAX
+                    } else {
+                        end[i]
+                    }
+                });
+                self.dirty.add(moved, out.lens());
+            }
+        }
+        self.middle = middle;
         self.geometry = out;
         self.old_geometry = old;
     }
@@ -1333,22 +1385,22 @@ impl Renderer {
         let ch = self.cell_h as f32;
         let baseline = self.baseline;
         let palette = self.palette;
-        let mut bg_run: Option<(f32, f32, [u8; 4])> = None;
+        let mut bg_run: Option<(f32, f32, [u8; 3])> = None;
         for (x, cell) in row.iter().enumerate() {
             let px = pad + x as f32 * cw;
             if cell.style.inverse || cell.style.bg != crate::grid::Color::Default {
                 let (r, g, b) = palette.style_colors(cell.style).1;
-                let rgba = [r, g, b, 255];
+                let rgb = [r, g, b];
                 match &mut bg_run {
-                    Some((_, end_x, color)) if *color == rgba => *end_x = px + cw,
+                    Some((_, end_x, color)) if *color == rgb => *end_x = px + cw,
                     Some((start_x, end_x, color)) => {
-                        push_color_quad(&mut out.bg, *start_x, py, *end_x - *start_x, ch, *color);
-                        bg_run = Some((px, px + cw, rgba));
+                        push_solid(&mut out.bg, *start_x, py, *end_x - *start_x, ch, *color);
+                        bg_run = Some((px, px + cw, rgb));
                     }
-                    None => bg_run = Some((px, px + cw, rgba)),
+                    None => bg_run = Some((px, px + cw, rgb)),
                 }
             } else if let Some((start_x, end_x, color)) = bg_run.take() {
-                push_color_quad(&mut out.bg, start_x, py, end_x - start_x, ch, color);
+                push_solid(&mut out.bg, start_x, py, end_x - start_x, ch, color);
             }
 
             let bytes = cell.text.as_bytes();
@@ -1363,7 +1415,7 @@ impl Renderer {
             }
 
             let (fg_r, fg_g, fg_b) = palette.style_colors(cell.style).0;
-            let fg_rgba = [fg_r, fg_g, fg_b, 255];
+            let fg = [fg_r, fg_g, fg_b];
 
             if has_deco {
                 if cell.style.underline {
@@ -1373,10 +1425,10 @@ impl Renderer {
                         } else {
                             palette.resolve(cell.style.ul, true)
                         };
-                    push_color_quad(&mut out.deco, px, py + ch - 3., cw, 1., [ur, ug, ub, 255]);
+                    push_solid(&mut out.deco, px, py + ch - 3., cw, 1., [ur, ug, ub]);
                 }
                 if cell.style.strike {
-                    push_color_quad(&mut out.deco, px, py + ch / 2., cw, 1., fg_rgba);
+                    push_solid(&mut out.deco, px, py + ch / 2., cw, 1., fg);
                 }
             }
 
@@ -1394,16 +1446,9 @@ impl Renderer {
                 if let Some(glyph) = g {
                     let gx = px + glyph.left;
                     let gy = py + baseline - glyph.top;
-                    push_tex_quad(&mut out.glyphs, gx, gy, glyph, cell.style.italic, fg_rgba);
+                    push_glyph(&mut out.glyphs, gx, gy, glyph, cell.style.italic, fg);
                     if cell.style.bold {
-                        push_tex_quad(
-                            &mut out.glyphs,
-                            gx + 1.0,
-                            gy,
-                            glyph,
-                            cell.style.italic,
-                            fg_rgba,
-                        );
+                        push_glyph(&mut out.glyphs, gx + 1.0, gy, glyph, cell.style.italic, fg);
                     }
                 }
                 continue;
@@ -1413,52 +1458,31 @@ impl Renderer {
                 let cx = px + cw / 2.;
                 let cy = py + ch / 2.;
                 match mask {
-                    16 => push_color_quad(&mut out.deco, px, py, cw, ch, fg_rgba),
-                    17 => push_color_quad(&mut out.deco, px, py, cw, ch / 2., fg_rgba),
-                    18 => push_color_quad(&mut out.deco, px, cy, cw, ch / 2., fg_rgba),
-                    19 => push_color_quad(&mut out.deco, px, py, cw / 2., ch, fg_rgba),
-                    20 => push_color_quad(&mut out.deco, cx, py, cw / 2., ch, fg_rgba),
+                    16 => push_solid(&mut out.deco, px, py, cw, ch, fg),
+                    17 => push_solid(&mut out.deco, px, py, cw, ch / 2., fg),
+                    18 => push_solid(&mut out.deco, px, cy, cw, ch / 2., fg),
+                    19 => push_solid(&mut out.deco, px, py, cw / 2., ch, fg),
+                    20 => push_solid(&mut out.deco, cx, py, cw / 2., ch, fg),
                     21 | 22 => {
-                        let (a, b) = if mask == 21 {
-                            (px, px + cw)
+                        let kind = if mask == 21 {
+                            TRIANGLE_RIGHT
                         } else {
-                            (px + cw, px)
+                            TRIANGLE_LEFT
                         };
-                        out.deco.extend_from_slice(&[
-                            ColorVert {
-                                x: a,
-                                y: py,
-                                rgba: fg_rgba,
-                            },
-                            ColorVert {
-                                x: b,
-                                y: cy,
-                                rgba: fg_rgba,
-                            },
-                            ColorVert {
-                                x: b,
-                                y: cy,
-                                rgba: fg_rgba,
-                            },
-                            ColorVert {
-                                x: a,
-                                y: py + ch,
-                                rgba: fg_rgba,
-                            },
-                        ]);
+                        push(&mut out.deco, Quad::shape(px, py, cw, ch, fg, kind));
                     }
                     _ => {
                         if mask & 1 != 0 {
-                            push_color_quad(&mut out.deco, px, cy, cw / 2. + 1., 1., fg_rgba);
+                            push_solid(&mut out.deco, px, cy, cw / 2. + 1., 1., fg);
                         }
                         if mask & 2 != 0 {
-                            push_color_quad(&mut out.deco, cx, cy, cw / 2., 1., fg_rgba);
+                            push_solid(&mut out.deco, cx, cy, cw / 2., 1., fg);
                         }
                         if mask & 4 != 0 {
-                            push_color_quad(&mut out.deco, cx, py, 1., ch / 2. + 1., fg_rgba);
+                            push_solid(&mut out.deco, cx, py, 1., ch / 2. + 1., fg);
                         }
                         if mask & 8 != 0 {
-                            push_color_quad(&mut out.deco, cx, cy, 1., ch / 2., fg_rgba);
+                            push_solid(&mut out.deco, cx, cy, 1., ch / 2., fg);
                         }
                     }
                 }
@@ -1469,22 +1493,15 @@ impl Renderer {
                 if let Some(glyph) = self.glyph(ch_val) {
                     let gx = px + glyph.left;
                     let gy = py + baseline - glyph.top;
-                    push_tex_quad(&mut out.glyphs, gx, gy, glyph, cell.style.italic, fg_rgba);
+                    push_glyph(&mut out.glyphs, gx, gy, glyph, cell.style.italic, fg);
                     if cell.style.bold {
-                        push_tex_quad(
-                            &mut out.glyphs,
-                            gx + 1.0,
-                            gy,
-                            glyph,
-                            cell.style.italic,
-                            fg_rgba,
-                        );
+                        push_glyph(&mut out.glyphs, gx + 1.0, gy, glyph, cell.style.italic, fg);
                     }
                 }
             }
         }
         if let Some((start_x, end_x, color)) = bg_run {
-            push_color_quad(&mut out.bg, start_x, py, end_x - start_x, ch, color);
+            push_solid(&mut out.bg, start_x, py, end_x - start_x, ch, color);
         }
     }
     fn draw_text(&mut self, grid: &Grid) {
@@ -1496,21 +1513,35 @@ impl Renderer {
             self.atlas_full = false;
         }
 
-        // SAFETY: paint has made the window context current on this thread and vertex slices live across glDrawArrays.
+        if let Some(gpu) = &mut self.instancer {
+            gpu.upload(self.geometry.layers(), std::mem::take(&mut self.dirty));
+        }
+        self.draw_quads(BACKGROUND);
+        self.draw_images(grid, 1);
+        self.draw_quads(GLYPHS);
+        self.draw_quads(DECORATION);
+    }
+    fn draw_quads(&mut self, layer: usize) {
+        let quads = self.geometry.layers()[layer];
+        if quads.is_empty() {
+            return;
+        }
+        let textured = layer == GLYPHS;
+        // SAFETY: paint has made the window context current on this thread.
         unsafe {
-            if !self.geometry.bg.is_empty() {
-                glDisable(0x0de1);
-                draw_color_quads(&self.geometry.bg);
-            }
-            self.draw_images(grid, 1);
-            if !self.geometry.glyphs.is_empty() {
-                glEnable(0x0de1);
+            if textured {
                 glBindTexture(0x0de1, self.texture);
-                draw_tex_quads(&self.geometry.glyphs);
             }
-            if !self.geometry.deco.is_empty() {
+            if let Some(gpu) = &self.instancer {
+                gpu.draw(layer, quads.len(), (self.width, self.height));
+            } else {
+                self.expanded.clear();
+                self.expanded.extend(quads.iter().flat_map(Quad::vertices));
+                if textured {
+                    glEnable(0x0de1);
+                }
+                draw_vertices(&self.expanded, ATLAS_SIZE as f32);
                 glDisable(0x0de1);
-                draw_color_quads(&self.geometry.deco);
             }
         }
     }
@@ -1577,100 +1608,17 @@ impl Renderer {
         }
     }
 }
-/// Append four vertices, written in place. Going through a stack array and memcpy stalls on
-/// store forwarding, which used to dominate building text geometry.
 #[inline(always)]
-fn push_quad<T>(verts: &mut Vec<T>, quad: impl Fn(usize) -> T) {
-    verts.reserve(4);
-    let len = verts.len();
-    for (i, slot) in verts.spare_capacity_mut()[..4].iter_mut().enumerate() {
-        slot.write(quad(i));
-    }
-    // SAFETY: the four elements past `len` were just initialized within the capacity.
-    unsafe { verts.set_len(len + 4) }
+fn push_solid(quads: &mut Vec<Quad>, x: f32, y: f32, w: f32, h: f32, rgb: [u8; 3]) {
+    push(quads, Quad::solid(x, y, w, h, rgb));
 }
 #[inline(always)]
-fn push_color_quad(verts: &mut Vec<ColorVert>, x: f32, y: f32, w: f32, h: f32, rgba: [u8; 4]) {
-    push_quad(verts, |i| ColorVert {
-        x: if matches!(i, 1 | 2) { x + w } else { x },
-        y: if i >= 2 { y + h } else { y },
-        rgba,
-    });
-}
-#[inline(always)]
-fn push_tex_quad(verts: &mut Vec<TexVert>, x: f32, y: f32, g: Glyph, italic: bool, rgba: [u8; 4]) {
-    let slant = if italic { g.h * 0.18 } else { 0. };
-    // Everything but the slant is a whole pixel. No round(): it is a libm call on x86-64.
-    let to = |v: f32| (v * SUBPIXEL) as i16;
-    let (left, right, slant) = (to(x), to(x + g.w), to(slant + 0.5 / SUBPIXEL));
-    let (top, bottom) = (to(y), to(y + g.h));
-    // Top left, top right, bottom right, bottom left.
-    push_quad(verts, |i| {
-        let (x, u) = if matches!(i, 1 | 2) {
-            (right, g.u1)
-        } else {
-            (left, g.u0)
-        };
-        let (x, y, v) = if i < 2 {
-            (x + slant, top, g.v0)
-        } else {
-            (x, bottom, g.v1)
-        };
-        TexVert { x, y, u, v, rgba }
-    });
-}
-unsafe fn draw_color_quads(verts: &[ColorVert]) {
-    let stride = std::mem::size_of::<ColorVert>() as c_int;
-    let base = verts.as_ptr().cast::<u8>();
-    unsafe {
-        glEnableClientState(0x8074);
-        glEnableClientState(0x8076);
-        glVertexPointer(2, 0x1406, stride, base.cast());
-        glColorPointer(
-            4,
-            0x1401,
-            stride,
-            base.add(std::mem::offset_of!(ColorVert, rgba)).cast(),
-        );
-        glDrawArrays(7, 0, verts.len() as c_int);
-        glDisableClientState(0x8076);
-        glDisableClientState(0x8074);
-    }
-}
-unsafe fn draw_tex_quads(verts: &[TexVert]) {
-    let stride = std::mem::size_of::<TexVert>() as c_int;
-    let base = verts.as_ptr().cast::<u8>();
-    unsafe {
-        glEnableClientState(0x8074);
-        glEnableClientState(0x8078);
-        glEnableClientState(0x8076);
-        // Vertices hold quarter pixels and texels.
-        glPushMatrix();
-        glScalef(1. / SUBPIXEL, 1. / SUBPIXEL, 1.);
-        glMatrixMode(0x1702);
-        glLoadIdentity();
-        glScalef(1. / ATLAS_SIZE as f32, 1. / ATLAS_SIZE as f32, 1.);
-        glVertexPointer(2, 0x1402, stride, base.cast());
-        glTexCoordPointer(
-            2,
-            0x1402,
-            stride,
-            base.add(std::mem::offset_of!(TexVert, u)).cast(),
-        );
-        glColorPointer(
-            4,
-            0x1401,
-            stride,
-            base.add(std::mem::offset_of!(TexVert, rgba)).cast(),
-        );
-        glDrawArrays(7, 0, verts.len() as c_int);
-        glLoadIdentity();
-        glMatrixMode(0x1700);
-        glPopMatrix();
-        glDisableClientState(0x8076);
-        glDisableClientState(0x8078);
-        glDisableClientState(0x8074);
-    }
+fn push_glyph(quads: &mut Vec<Quad>, x: f32, y: f32, g: Glyph, italic: bool, rgb: [u8; 3]) {
+    let slant = if italic { Quad::slant(g.h) } else { 0 };
+    push(
+        quads,
+        Quad::glyph(x, y, (g.w, g.h), (g.u0, g.v0), slant, rgb),
+    );
 }
 unsafe fn quad(x: f32, y: f32, w: f32, h: f32) {
     unsafe {
@@ -1699,6 +1647,7 @@ impl Drop for Renderer {
             }
             FT_Done_Face(self.face);
             FT_Done_FreeType(self.library);
+            self.instancer = None;
             SDL_GL_DeleteContext(self.context);
             SDL_DestroyWindow(self.window);
             SDL_Quit();
@@ -2174,6 +2123,12 @@ fn row_cache_is_minimal_and_exact() {
         assert_eq!((r.rebuilt_rows, r.glyph_loads), (0, 0), "{seq:?}");
         r.rows.clear();
         assert!(cached == shot(&mut r, &snap), "{seq:?}");
+        // Drivers without instancing show the same picture.
+        assert!(r.instancer.take().is_some());
+        assert!(cached == shot(&mut r, &snap), "fixed pipeline, {seq:?}");
+        r.instancer = Instancer::new();
+        r.rows.clear();
+        assert!(cached == shot(&mut r, &snap), "new buffers, {seq:?}");
     };
     let screen: String = (1..=30)
         .map(|y| {
@@ -2191,6 +2146,13 @@ fn row_cache_is_minimal_and_exact() {
     step("\x1b[H\x1bM", 1);
     step("\x1b[5;20r\x1b[20;1H\n\x1b[r", 1);
     step("\x1b[5;20r\x1b[5;1H\x1bM\x1b[r\x1b[2;1Hx\x1b[29;1H漢", 3);
+    // Fewer, more and equally many quads in the middle of the screen.
+    step("\x1b[9;1H\x1b[K", 1);
+    step(
+        "\x1b[9;1H\x1b[1;3;4;7mslanted\u{e0b0}\u{e0b2}█▄▌┼\x1b[0m",
+        1,
+    );
+    step("\x1b[9;1Hx\x1b[12;1H\x1b[K\x1b[14;1Hy", 3);
     // An empty screen skips text altogether.
     step("\x1b[2J", 0);
 }
