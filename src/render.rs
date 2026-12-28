@@ -64,6 +64,7 @@ pub fn push_wake_event(event_type: u32) {
 #[cfg_attr(target_os = "linux", link(name = "GL"))]
 #[cfg_attr(target_os = "macos", link(name = "OpenGL", kind = "framework"))]
 unsafe extern "C" {
+    fn glScissor(x: i32, y: i32, w: i32, h: i32);
     fn glViewport(x: c_int, y: c_int, w: c_int, h: c_int);
     fn glMatrixMode(mode: u32);
     fn glLoadIdentity();
@@ -300,6 +301,63 @@ struct Texture {
     name: u32,
     size: (usize, usize),
 }
+/// Clipped bounds of opaque tiles. Only merge when the union really is a
+/// rectangle. An L-shaped overlap must never hide pixels in its empty corner.
+#[derive(Clone, Copy)]
+struct Cover {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+impl Cover {
+    fn contains(self, other: Self) -> bool {
+        self.left <= other.left
+            && self.top <= other.top
+            && self.right >= other.right
+            && self.bottom >= other.bottom
+    }
+    fn merge(self, other: Self) -> Option<Self> {
+        let vertical = self.left == other.left
+            && self.right == other.right
+            && self.top <= other.bottom
+            && other.top <= self.bottom;
+        let horizontal = self.top == other.top
+            && self.bottom == other.bottom
+            && self.left <= other.right
+            && other.left <= self.right;
+        (vertical || horizontal).then_some(Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        })
+    }
+}
+/// Limit the extra work for fragmented panes. The exact-match set still handles
+/// arbitrarily many identical bounds.
+#[derive(Default)]
+struct Covers(arrayvec::ArrayVec<Cover, 32>);
+impl Covers {
+    fn hides(&self, r: Cover) -> bool {
+        self.0.iter().any(|c| c.contains(r))
+    }
+    fn add(&mut self, mut r: Cover) {
+        let mut i = 0;
+        while i < self.0.len() {
+            if r.contains(self.0[i]) {
+                self.0.swap_remove(i);
+            } else if let Some(union) = r.merge(self.0[i]) {
+                self.0.swap_remove(i);
+                r = union;
+                i = 0;
+            } else {
+                i += 1;
+            }
+        }
+        let _ = self.0.try_push(r);
+    }
+}
 #[derive(Default)]
 struct ImageBatch {
     covered: HashSet<(i32, i32, usize, usize)>,
@@ -335,8 +393,7 @@ impl ImageBatch {
             let p = &grid.images[i];
             std::cmp::Reverse((p.z, p.removed.is_none(), p.id, i))
         });
-        let mut bands_all: arrayvec::ArrayVec<(i32, i32), 32> = arrayvec::ArrayVec::new();
-        let mut bands_front: arrayvec::ArrayVec<(i32, i32), 32> = arrayvec::ArrayVec::new();
+        let mut covers = Covers::default();
         self.visible.retain(|&index| {
             let p = &grid.images[index];
             let x = padding + p.x * cell_w;
@@ -351,6 +408,15 @@ impl ImageBatch {
             {
                 return false;
             }
+            let bounds = Cover {
+                left: x.max(0),
+                top: y.max(0),
+                right: (x + p.w as i32).min(width),
+                bottom: (y + p.h as i32).min(height),
+            };
+            if covers.hides(bounds) {
+                return false;
+            }
             let plane = if p.z < -(1 << 30) {
                 0
             } else if p.z < 0 {
@@ -359,43 +425,68 @@ impl ImageBatch {
                 2
             };
             self.layer_mask |= 1 << plane;
-            // A newer opaque tile hides an older tile with the same bounds.
-            // Keep both placements so deletion can reveal the older one.
-            if p.image.is_opaque() {
+            // A pending decode may fail. Only confirmed pixels can hide another tile.
+            if p.image.is_ready() && !p.image.failed() && p.image.is_opaque() {
+                covers.add(bounds);
+                let full = covers.hides(Cover {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                });
+                self.full_opaque |= full;
+                self.full_front_opaque |= full && plane == 2;
                 self.covered.insert(rect);
-                if x <= 0 && x + p.w as i32 >= width {
-                    let span = (y.max(0), (y + p.h as i32).min(height));
-                    let _ = bands_all.try_push(span);
-                    if plane == 2 {
-                        let _ = bands_front.try_push(span);
-                    }
-                }
             }
             self.live.insert(p.image.key);
             true
         });
-        let covers = |bands: &mut arrayvec::ArrayVec<(i32, i32), 32>| {
-            if bands.is_empty() {
-                return false;
-            }
-            bands.sort_unstable();
-            let mut covered_y = 0;
-            for &(a, b) in bands.iter() {
-                if a > covered_y {
-                    return false;
-                }
-                covered_y = covered_y.max(b);
-                if covered_y >= height {
-                    return true;
-                }
-            }
-            false
-        };
-        self.full_opaque = covers(&mut bands_all);
-        self.full_front_opaque = covers(&mut bands_front);
     }
 }
+#[test]
+fn tiled_cover_keeps_holes_and_transparency() {
+    use crate::graphics::{Image, Placement};
+    let mut grid = Grid::new(10, 10, 0);
+    let tile = |id, x, y, w, h| Placement {
+        image: Image::new(1, 1, vec![0, 0, 0]).unwrap(),
+        x,
+        y,
+        w,
+        h,
+        src: [0., 0., 1., 1.],
+        id,
+        pid: 1,
+        z: 0,
+        removed: None,
+    };
+    grid.images = vec![
+        tile(1, 0, 0, 100, 100),
+        tile(2, -1, 0, 60, 100),
+        tile(3, 5, 0, 50, 50),
+        tile(4, 5, 5, 50, 50),
+    ];
+    let mut b = ImageBatch::default();
+    b.prepare(&grid, 100, 100, 0, 10, 10);
+    assert_eq!(b.visible, [3, 2, 1]);
+    assert!(b.full_front_opaque);
+    assert!(!b.live.contains(&grid.images[0].image.key));
+    grid.images[3].w = 49;
+    b.prepare(&grid, 100, 100, 0, 10, 10);
+    assert_eq!(b.visible, [3, 2, 1, 0]);
+    grid.images[3].w = 50;
+    grid.images[3].image = Image::new(1, 1, vec![0, 0, 0, 120]).unwrap();
+    b.prepare(&grid, 100, 100, 0, 10, 10);
+    assert_eq!(b.visible, [3, 2, 1, 0]);
+    grid.images.pop();
+    b.prepare(&grid, 100, 100, 0, 10, 10);
+    assert_eq!(b.visible, [2, 1, 0]);
+}
+
 pub struct Renderer {
+    history: crate::damage::History,
+    backend: crate::damage::Backend,
+    // Conservative maximum glyph overhang, in rows, since the last font reset.
+    bleed: usize,
     suppress_text: bool,
     pub selection: crate::clipboard::Selection,
     pub palette: crate::config::Palette,
@@ -592,6 +683,9 @@ impl Renderer {
             glEnable(0x0be2);
             glBlendFunc(0x0302, 0x0303);
             let mut renderer = Self {
+                history: Default::default(),
+                backend: crate::damage::Backend::current(),
+                bleed: 1,
                 suppress_text: false,
                 window,
                 context,
@@ -689,6 +783,8 @@ impl Renderer {
         self.reset_glyphs();
     }
     fn reset_glyphs(&mut self) {
+        self.history.invalidate();
+        self.bleed = 1;
         self.rows.clear();
         self.atlas_full = false;
         self.glyphs.clear();
@@ -714,6 +810,9 @@ impl Renderer {
         let dpi_changed =
             (next_sx - self.scale_x).abs() > 0.01 || (next_sy - self.scale_y).abs() > 0.01;
         let size_changed = draw_w != self.width || draw_h != self.height;
+        if size_changed {
+            self.history.invalidate();
+        }
         self.width = draw_w;
         self.height = draw_h;
         self.scale_x = next_sx;
@@ -848,7 +947,10 @@ impl Renderer {
         match kind {
             0x100 => out.push(Event::Quit),
             0x200 => match bytes[12] {
-                3 => out.push(Event::Expose),
+                3 => {
+                    self.history.invalidate();
+                    out.push(Event::Expose)
+                }
                 5 | 6 => out.push(Event::Resize),
                 12 => out.push(Event::Focus(true)),
                 13 => out.push(Event::Focus(false)),
@@ -1024,6 +1126,9 @@ impl Renderer {
                 left: slot.bitmap_left as f32,
                 top: slot.bitmap_top as f32,
             };
+            let top = self.baseline - glyph.top;
+            let over = (-top).max(top + glyph.h - self.cell_h as f32);
+            self.bleed = self.bleed.max((over / self.cell_h as f32).ceil() as usize);
             self.atlas_x += w + 1;
             self.atlas_row_h = self.atlas_row_h.max(h);
             Some(glyph)
@@ -1206,7 +1311,12 @@ impl Renderer {
         }
     }
     pub fn draw(&mut self, grid: &Grid) {
-        self.paint(grid);
+        let age = (grid.images.is_empty()
+            && grid.has_text
+            && !self.selection.active()
+            && !matches!(self.backend, crate::damage::Backend::Unknown))
+        .then(|| self.backend.age());
+        self.paint_age(grid, age);
         self.pace(grid);
         // SAFETY: this renderer owns the SDL window and current GL context.
         unsafe { SDL_GL_SwapWindow(self.window) }
@@ -1455,14 +1565,15 @@ impl Renderer {
             }
 
             if let Some(mask) = lines(cell.text.as_str()) {
-                let cx = px + cw / 2.;
-                let cy = py + ch / 2.;
+                // Align one-pixel pane separators to pixel edges even for odd cell sizes.
+                let cx = px + (cw / 2.).floor();
+                let cy = py + (ch / 2.).floor();
                 match mask {
                     16 => push_solid(&mut out.deco, px, py, cw, ch, fg),
-                    17 => push_solid(&mut out.deco, px, py, cw, ch / 2., fg),
-                    18 => push_solid(&mut out.deco, px, cy, cw, ch / 2., fg),
-                    19 => push_solid(&mut out.deco, px, py, cw / 2., ch, fg),
-                    20 => push_solid(&mut out.deco, cx, py, cw / 2., ch, fg),
+                    17 => push_solid(&mut out.deco, px, py, cw, cy - py, fg),
+                    18 => push_solid(&mut out.deco, px, cy, cw, py + ch - cy, fg),
+                    19 => push_solid(&mut out.deco, px, py, cx - px, ch, fg),
+                    20 => push_solid(&mut out.deco, cx, py, px + cw - cx, ch, fg),
                     21 | 22 => {
                         let kind = if mask == 21 {
                             TRIANGLE_RIGHT
@@ -1473,16 +1584,16 @@ impl Renderer {
                     }
                     _ => {
                         if mask & 1 != 0 {
-                            push_solid(&mut out.deco, px, cy, cw / 2. + 1., 1., fg);
+                            push_solid(&mut out.deco, px, cy, cx - px + 1., 1., fg);
                         }
                         if mask & 2 != 0 {
-                            push_solid(&mut out.deco, cx, cy, cw / 2., 1., fg);
+                            push_solid(&mut out.deco, cx, cy, px + cw - cx, 1., fg);
                         }
                         if mask & 4 != 0 {
-                            push_solid(&mut out.deco, cx, py, 1., ch / 2. + 1., fg);
+                            push_solid(&mut out.deco, cx, py, 1., cy - py + 1., fg);
                         }
                         if mask & 8 != 0 {
-                            push_solid(&mut out.deco, cx, cy, 1., ch / 2., fg);
+                            push_solid(&mut out.deco, cx, cy, 1., py + ch - cy, fg);
                         }
                     }
                 }
@@ -1504,7 +1615,7 @@ impl Renderer {
             push_solid(&mut out.bg, start_x, py, end_x - start_x, ch, color);
         }
     }
-    fn draw_text(&mut self, grid: &Grid) {
+    fn prepare_text(&mut self, grid: &Grid) {
         self.update_rows(grid);
         if self.atlas_full {
             // Start over with the glyphs on screen. If even those do not fit, the rest stays blank.
@@ -1516,13 +1627,16 @@ impl Renderer {
         if let Some(gpu) = &mut self.instancer {
             gpu.upload(self.geometry.layers(), std::mem::take(&mut self.dirty));
         }
-        self.draw_quads(BACKGROUND);
-        self.draw_images(grid, 1);
-        self.draw_quads(GLYPHS);
-        self.draw_quads(DECORATION);
     }
-    fn draw_quads(&mut self, layer: usize) {
-        let quads = self.geometry.layers()[layer];
+    fn draw_text(&mut self, grid: &Grid, rows: std::ops::Range<usize>) {
+        self.draw_quads(BACKGROUND, &rows);
+        self.draw_images(grid, 1);
+        self.draw_quads(GLYPHS, &rows);
+        self.draw_quads(DECORATION, &rows);
+    }
+    fn draw_quads(&mut self, layer: usize, rows: &std::ops::Range<usize>) {
+        let range = self.rows[rows.start].start[layer]..self.rows[rows.end - 1].end[layer];
+        let quads = &self.geometry.layers()[layer][range.clone()];
         if quads.is_empty() {
             return;
         }
@@ -1533,7 +1647,7 @@ impl Renderer {
                 glBindTexture(0x0de1, self.texture);
             }
             if let Some(gpu) = &self.instancer {
-                gpu.draw(layer, quads.len(), (self.width, self.height));
+                gpu.draw(layer, range, (self.width, self.height));
             } else {
                 self.expanded.clear();
                 self.expanded.extend(quads.iter().flat_map(Quad::vertices));
@@ -1545,7 +1659,12 @@ impl Renderer {
             }
         }
     }
+    #[cfg(test)]
     fn paint(&mut self, grid: &Grid) {
+        // Tests that read the same back buffer without swapping know its age.
+        self.paint_age(grid, Some(1));
+    }
+    fn paint_age(&mut self, grid: &Grid, age: Option<usize>) {
         // SAFETY: valid current GL context on this thread.
         unsafe {
             glViewport(0, 0, self.width, self.height);
@@ -1555,6 +1674,48 @@ impl Renderer {
             glMatrixMode(0x1700);
             glLoadIdentity();
             self.prepare_images(grid);
+            let text = grid.has_text && !self.batch.full_front_opaque;
+            if text {
+                self.prepare_text(grid);
+            }
+            let mut rows = 0..grid.rows;
+            let mut clipped = false;
+            if text
+                && grid.images.is_empty()
+                && !self.selection.active()
+                && let Some(age) = age
+            {
+                if let Some(band) = self.history.record(grid, age) {
+                    if band.is_empty() {
+                        return;
+                    }
+                    // Clear overhanging glyphs too, then include neighboring rows that
+                    // can draw into the cleared strip. Scissoring prevents double blending.
+                    let expand = |band: std::ops::Range<usize>| {
+                        band.start.saturating_sub(self.bleed)
+                            ..(band.end + self.bleed).min(grid.rows)
+                    };
+                    let band = expand(band);
+                    if band.len() < grid.rows {
+                        let top = if band.start == 0 {
+                            0
+                        } else {
+                            self.padding + band.start as i32 * self.cell_h
+                        };
+                        let end = if band.end == grid.rows {
+                            self.height
+                        } else {
+                            self.padding + band.end as i32 * self.cell_h
+                        };
+                        glEnable(0x0c11);
+                        glScissor(0, self.height - end, self.width, (end - top).max(0));
+                        clipped = true;
+                        rows = expand(band);
+                    }
+                }
+            } else {
+                self.history.invalidate();
+            }
             let skip_clear =
                 self.batch.full_front_opaque || (self.batch.full_opaque && !grid.has_text);
             if !skip_clear {
@@ -1564,8 +1725,8 @@ impl Renderer {
             }
             self.draw_images(grid, 0);
             // Image-only screens skip text batching and cell scans entirely.
-            if grid.has_text && !self.batch.full_front_opaque {
-                self.draw_text(grid);
+            if text {
+                self.draw_text(grid, rows);
             } else {
                 self.draw_images(grid, 1);
             }
@@ -1588,6 +1749,9 @@ impl Renderer {
                 glEnd();
             }
             self.draw_images(grid, 2);
+            if clipped {
+                glDisable(0x0c11);
+            }
             if self.selection.active() {
                 let (sr, sg, sb) = self.palette.selection;
                 glDisable(0x0de1);
@@ -2122,12 +2286,15 @@ fn row_cache_is_minimal_and_exact() {
         shot(&mut r, &snap);
         assert_eq!((r.rebuilt_rows, r.glyph_loads), (0, 0), "{seq:?}");
         r.rows.clear();
+        r.history.invalidate();
         assert!(cached == shot(&mut r, &snap), "{seq:?}");
         // Drivers without instancing show the same picture.
         assert!(r.instancer.take().is_some());
+        r.history.invalidate();
         assert!(cached == shot(&mut r, &snap), "fixed pipeline, {seq:?}");
         r.instancer = Instancer::new();
         r.rows.clear();
+        r.history.invalidate();
         assert!(cached == shot(&mut r, &snap), "new buffers, {seq:?}");
     };
     let screen: String = (1..=30)
@@ -2140,6 +2307,10 @@ fn row_cache_is_minimal_and_exact() {
         .collect();
     step(&screen, 30);
     step("\x1b[5;3Hx", 1);
+    step("\x1b[5;3H\x1b[?25l", 0);
+    step("\x1b[?25h\x1b[5 q", 0);
+    step("\x1b[2 q\x1b[1;1H\x1b[3mÄ\u{301}\x1b[0m", 1);
+    step("\x1b[30;1H末", 1);
     step("\x1b[H\x1b[2;2H", 0);
     step("\x1b[30;1H\r\nnew", 1);
     step("\r\na\r\nb\r\nc", 3);
@@ -2155,6 +2326,22 @@ fn row_cache_is_minimal_and_exact() {
     step("\x1b[9;1Hx\x1b[12;1H\x1b[K\x1b[14;1Hy", 3);
     // An empty screen skips text altogether.
     step("\x1b[2J", 0);
+
+    // Simulate a swap chain: two intervening frames changed the GPU geometry
+    // but the next drawable still holds the first frame.
+    t.feed(screen.as_bytes(), &mut vec![]);
+    t.feed(b"\x1b[14;3H", &mut vec![]);
+    shot(&mut r, &t.grid);
+    for seq in ["\x1b[12;3Hmore", "\x1b[19;4Htext"] {
+        t.feed(seq.as_bytes(), &mut vec![]);
+        r.prepare_text(&t.grid);
+        r.history.record(&t.grid, 0);
+    }
+    t.feed(b"\x1b[15;4H!", &mut vec![]);
+    r.paint_age(&t.grid, Some(3));
+    let partial = shot(&mut r, &t.grid);
+    r.history.invalidate();
+    assert!(partial == shot(&mut r, &t.grid));
 }
 
 #[cfg(test)]

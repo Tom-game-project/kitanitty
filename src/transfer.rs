@@ -125,7 +125,7 @@ impl Transfer {
         if self.len < size(w, h)? / 4 * channels {
             return None;
         }
-        decode_chunks(w * h, |first, dst| {
+        decode_chunks(w * h, rgb, |first, dst| {
             let at = self.offset + (first * channels) as u64;
             if !rgb {
                 return self.file.read_exact_at(dst, at).is_ok();
@@ -136,7 +136,6 @@ impl Transfer {
             expand_rgb(tmp, dst);
             ok
         })
-        .map(|(px, opaque)| (px, rgb || opaque))
     }
 }
 
@@ -147,6 +146,7 @@ const CHUNK_PIXELS: usize = 16_380;
 /// Fill an RGBA buffer in parallel. `f(first_pixel, dst)` returns false on bad input.
 fn decode_chunks(
     pixels: usize,
+    rgb: bool,
     f: impl Fn(usize, &mut [u8]) -> bool + Sync,
 ) -> Option<(Vec<u8>, bool)> {
     let mut out = take_buffer_dirty(pixels * 4);
@@ -156,7 +156,7 @@ fn decode_chunks(
         let mut dst = chunks[i].lock().unwrap();
         if !f(i * CHUNK_PIXELS, &mut dst) {
             good.store(false, Ordering::Relaxed);
-        } else if opaque.load(Ordering::Relaxed) && !all_opaque(&dst) {
+        } else if !rgb && opaque.load(Ordering::Relaxed) && !all_opaque(&dst) {
             opaque.store(false, Ordering::Relaxed);
         }
     });
@@ -176,7 +176,7 @@ pub fn decode_base64_pixels(b64: &[u8], w: usize, h: usize, rgb: bool) -> Option
     if b64.len() != raw_len.div_ceil(3) * 4 {
         return None;
     }
-    decode_chunks(w * h, |first, dst| {
+    decode_chunks(w * h, rgb, |first, dst| {
         let len = dst.len() / 4 * channels;
         let start = first * channels / 3 * 4;
         let src = &b64[start..start + len.div_ceil(3) * 4];

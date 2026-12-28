@@ -228,6 +228,15 @@ pub fn parallel_for(count: usize, f: &(dyn Fn(usize) + Sync)) -> bool {
 
 /// Expand packed RGB to RGBA. `dst` holds exactly four bytes per source pixel.
 pub fn expand_rgb(src: &[u8], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    let (src, dst) = if src.len() >= 48 && std::is_x86_feature_detected!("ssse3") {
+        let blocks = (src.len() / 48).min(dst.len() / 64);
+        // SAFETY: SSSE3 was detected above, and both slices contain every block.
+        unsafe { expand_blocks(&src[..blocks * 48], &mut dst[..blocks * 64]) };
+        (&src[blocks * 48..], &mut dst[blocks * 64..])
+    } else {
+        (src, dst)
+    };
     let dst = dst.as_chunks_mut::<4>().0;
     let n = dst.len().min(src.len() / 3);
     let Some(last) = n.checked_sub(1) else {
@@ -240,6 +249,49 @@ pub fn expand_rgb(src: &[u8], dst: &mut [u8]) {
     }
     let tail = &src[last * 3..];
     dst[last] = [tail[0], tail[1], tail[2], 255];
+}
+
+// Four shuffles expand 16 pixels. Load the last vector four bytes earlier
+// so even an exactly sized input never reads into the next page.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn expand_blocks(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let mask = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
+    let last = _mm_setr_epi8(4, 5, 6, -1, 7, 8, 9, -1, 10, 11, 12, -1, 13, 14, 15, -1);
+    let alpha = _mm_set1_epi32(0xff000000u32 as i32);
+    for (rgb, rgba) in src
+        .as_chunks::<48>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<64>().0)
+    {
+        for (offset, shuffle, out) in [(0, mask, 0), (12, mask, 16), (24, mask, 32), (32, last, 48)]
+        {
+            // SAFETY: unaligned 16 byte loads and stores end within the fixed-size blocks.
+            unsafe {
+                let v = _mm_loadu_si128(rgb.as_ptr().add(offset).cast());
+                _mm_storeu_si128(
+                    rgba.as_mut_ptr().add(out).cast(),
+                    _mm_or_si128(_mm_shuffle_epi8(v, shuffle), alpha),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rgb_expansion_blocks_and_tails() {
+    let src: Vec<_> = (0..400).map(|i| (i * 53) as u8).collect();
+    for len in 0..=393 {
+        let mut dst = [42; 540];
+        expand_rgb(&src[1..1 + len], &mut dst[3..]);
+        for i in 0..len / 3 {
+            assert_eq!(dst[3 + i * 4..6 + i * 4], src[1 + i * 3..4 + i * 3]);
+            assert_eq!(dst[6 + i * 4], 255);
+        }
+        assert!(dst[3 + len / 3 * 4..].iter().all(|b| *b == 42));
+    }
 }
 
 pub fn all_opaque(rgba: &[u8]) -> bool {

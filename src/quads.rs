@@ -362,11 +362,11 @@ impl Instancer {
             }
         }
     }
-    /// Draw the first `count` quads of a layer on a window of `size` pixels. Glyphs come from the
+    /// Draw a contiguous range of quads of a layer on a window of `size` pixels. Glyphs come from the
     /// texture that is bound.
-    pub fn draw(&self, layer: usize, count: usize, size: (c_int, c_int)) {
+    pub fn draw(&self, layer: usize, range: std::ops::Range<usize>, size: (c_int, c_int)) {
         const STRIDE: c_int = size_of::<Quad>() as c_int;
-        // SAFETY: upload() has put `count` quads into the buffer; offsets are those of `Quad`.
+        // SAFETY: upload() has put the requested quads into the buffer; offsets are those of `Quad`.
         unsafe {
             (self.gl.UseProgram)(self.program);
             (self.gl.Uniform2f)(
@@ -380,11 +380,11 @@ impl Instancer {
                 (2, 2, SHORT, 0, offset_of!(Quad, u)),
                 (3, 4, UNSIGNED_BYTE, 1, offset_of!(Quad, rgb)),
             ] {
-                let offset = ptr::without_provenance(offset);
+                let offset = ptr::without_provenance(range.start * size_of::<Quad>() + offset);
                 (self.gl.VertexAttribPointer)(i, n, ty, normalized, STRIDE, offset);
             }
             (self.gl.BindBuffer)(ARRAY_BUFFER, 0);
-            (self.gl.DrawArraysInstanced)(5, 0, 4, count as c_int);
+            (self.gl.DrawArraysInstanced)(5, 0, 4, range.len() as c_int);
             (self.gl.UseProgram)(0);
         }
     }

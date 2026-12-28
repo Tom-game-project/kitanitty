@@ -52,6 +52,7 @@ kitanitty --help | --version
 - `src/config.rs`: zero-dependency `key = value` config parser, CLI flags, and color palette.
 - `src/pty.rs`: POSIX PTY creation, shell/command launch, resize, and SIGWINCH.
 - `src/io.rs`: the I/O thread. Sole reader and writer of the PTY, and publisher of the newest frame.
+- `src/damage.rs` tracks the row stamps and cursor of the four most recent frames for partial repaint.
 - `src/quads.rs`: instanced drawing of backgrounds, glyphs and decorations.
 - `src/graphics.rs`: worker pool, bounded buffer pool, images and placements.
 - `src/sixel.rs`, `src/kitty.rs`, `src/transfer.rs`: image decoders, and file/shared memory transfers.
@@ -65,10 +66,10 @@ The I/O thread parses PTY output. The window thread owns the OpenGL context. Syn
 
 ## Build and run
 
-Install Rust (1.88+), SDL2, OpenGL, and FreeType development libraries. On Debian or Ubuntu:
+Install Rust (1.88+), SDL2, OpenGL, and FreeType development libraries. Linux also needs EGL. On Debian or Ubuntu:
 
 ```sh
-sudo apt install build-essential libsdl2-dev libgl-dev libfreetype-dev fonts-noto-core
+sudo apt install build-essential libsdl2-dev libgl-dev libegl-dev libfreetype-dev fonts-noto-core
 cargo run --locked
 ```
 
@@ -108,6 +109,7 @@ On Linux with SDL offscreen OpenGL, the following tests drive the installed edit
 ```sh
 SHELL=/bin/sh SDL_VIDEODRIVER=offscreen cargo test editor_smoke -- --ignored
 SDL_VIDEODRIVER=offscreen cargo test pane_pixels -- --ignored
+SDL_VIDEODRIVER=offscreen cargo test row_cache_is_minimal_and_exact -- --ignored
 SDL_VIDEODRIVER=offscreen cargo test crop_and_placeholder_pixels -- --ignored
 SHELL=/bin/sh SDL_VIDEODRIVER=offscreen cargo test sdl_key_events_to_pty -- --ignored
 ```
@@ -166,7 +168,7 @@ scripts/perf-gate.sh            # against HEAD
 ROUNDS=9 LIMIT=5 scripts/perf-gate.sh 81c82bd
 ```
 
-`src/perf.rs` measures parsing, text and image frames up to the finished GPU work. `tests/e2e.rs` starts the real binary and measures complete round trips through the PTY. Timing depends on the machine, so `cargo test` checks amounts of work instead: rows copied per snapshot, geometry rows rebuilt and glyphs loaded per frame, images kept, and buffer memory.
+`src/perf.rs` measures parsing, text and image frames up to the finished GPU work. `tests/e2e.rs` starts the real binary and measures complete round trips through the PTY. The in-process text benchmark reuses the same offscreen buffer (age 1). It excludes swaps and cannot predict whether a window system will preserve buffers. Timing depends on the machine, so `cargo test` checks amounts of work instead: rows copied per snapshot, geometry rows rebuilt and glyphs loaded per frame, images kept, and buffer memory.
 
 ## Flicker check
 
@@ -188,7 +190,7 @@ SDL_VIDEODRIVER=offscreen cargo test image_replacement_pixels -- --ignored
 
 ## Current limits
 
-Kitty supports RGB, RGBA and PNG with optional zlib compression, sent directly (`t=d`), in regular files (`t=f`, `t=t`) or, on Linux, in shared memory (`t=s`), source rectangle cropping (`x`, `y`, `w`, `h`), z-index layering, placement by ID, virtual placements (`U=1`) with Unicode placeholders (`U+10EEEE`), and deletion by ID or all. Files below `/proc`, `/sys` and `/dev` are refused, except for `/dev/shm`. Kitty keyboard protocol supports disambiguate mode (flag 1) and per-screen stack push/pop. Sixel supports RGB and HLS palette definitions, repeats and transparent backgrounds. Images are limited to 8192 pixels per axis and 64 MiB decoded. Images scroll off the visible grid without being retained in scrollback. Each published change redraws the whole window from geometry kept on the GPU; redrawing only the changed part is pending.
+Kitty supports RGB, RGBA and PNG with optional zlib compression, sent directly (`t=d`), in regular files (`t=f`, `t=t`) or, on Linux, in shared memory (`t=s`), source rectangle cropping (`x`, `y`, `w`, `h`), z-index layering, placement by ID, virtual placements (`U=1`) with Unicode placeholders (`U+10EEEE`), and deletion by ID or all. Files below `/proc`, `/sys` and `/dev` are refused, except for `/dev/shm`. Kitty keyboard protocol supports disambiguate mode (flag 1) and per-screen stack push/pop. Sixel supports RGB and HLS palette definitions, repeats and transparent backgrounds. Images are limited to 8192 pixels per axis and 64 MiB decoded. Images scroll off the visible grid without being retained in scrollback. Linux text rendering repaints the changed rows and nearby glyphs when EGL or GLX reports a usable buffer age. Images, active selections, macOS and unknown buffer contents use full redraws.
 
 ## License
 
