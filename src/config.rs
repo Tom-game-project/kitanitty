@@ -1,4 +1,4 @@
-use crate::grid::{Color, Style};
+use crate::cell::*;
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -41,16 +41,16 @@ impl Palette {
 
     #[inline]
     pub fn resolve(&self, color: Color, foreground: bool) -> (u8, u8, u8) {
-        match color {
-            Color::Default => {
+        match color.kind() {
+            ColorKind::Default => {
                 if foreground {
                     self.fg
                 } else {
                     self.bg
                 }
             }
-            Color::Rgb(r, g, b) => (r, g, b),
-            Color::Indexed(n) => {
+            ColorKind::Rgb(r, g, b) => (r, g, b),
+            ColorKind::Indexed(n) => {
                 if n < 16 {
                     self.ansi[n as usize]
                 } else if n < 232 {
@@ -69,13 +69,13 @@ impl Palette {
     pub fn style_colors(&self, style: Style) -> ((u8, u8, u8), (u8, u8, u8)) {
         let mut fg = self.resolve(style.fg, true);
         let mut bg = self.resolve(style.bg, false);
-        if style.inverse {
+        if style.has(INVERSE) {
             std::mem::swap(&mut fg, &mut bg);
         }
-        if style.dim {
+        if style.has(DIM) {
             fg = (fg.0 / 2, fg.1 / 2, fg.2 / 2);
         }
-        if style.hidden {
+        if style.has(HIDDEN) {
             fg = bg;
         }
         (fg, bg)
@@ -136,6 +136,7 @@ impl Default for Config {
 pub enum CliAction {
     Run(Box<Config>),
     Help,
+    ListFonts,
     Version,
 }
 
@@ -143,10 +144,13 @@ pub const USAGE: &str = "\
 Usage: kitanitty [OPTIONS] [-e COMMAND [ARGS...]] [-- COMMAND [ARGS...]]
 
 Options:
-  --config <PATH>  Load configuration from PATH
-  -e <COMMAND>     Execute COMMAND instead of the default shell
-  -h, --help       Show this help message
-  -V, --version    Show version information";
+  --config <PATH>     Load configuration from PATH
+  --font <NAME>       Use an installed font family or a font file
+  --font-size <SIZE>  Set the font size in pixels (6 to 96)
+  --list-fonts        List the installed monospace font families
+  -e <COMMAND>        Execute COMMAND instead of the default shell
+  -h, --help          Show this help message
+  -V, --version       Show version information";
 
 pub fn default_config_path() -> Option<PathBuf> {
     if let Some(path) = env::var_os("KITANITTY_CONFIG").filter(|v| !v.is_empty()) {
@@ -178,6 +182,7 @@ fn load_from_slice(
     env_font: Option<String>,
 ) -> Result<CliAction, String> {
     let mut explicit_config: Option<PathBuf> = None;
+    let (mut font, mut font_size) = (None, None);
     let mut command = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -197,6 +202,25 @@ fn load_from_slice(
                     return Err("--config requires a path".into());
                 }
                 explicit_config = Some(PathBuf::from(path));
+                i += 1;
+            }
+            "--list-fonts" => return Ok(CliAction::ListFonts),
+            arg if ["--font", "--font-size"].contains(&arg.split('=').next().unwrap()) => {
+                let (key, value) = match arg.split_once('=') {
+                    Some((key, value)) => (key, Some(value)),
+                    None => {
+                        i += 1;
+                        (arg, args.get(i).map(String::as_str))
+                    }
+                };
+                let value = value.filter(|v| !v.is_empty());
+                let value = value.ok_or_else(|| format!("{key} requires a value"))?;
+                if key == "--font" {
+                    font = Some(value.to_string());
+                } else {
+                    let size = parse_font_size(value);
+                    font_size = Some(size.ok_or_else(|| format!("invalid font size: {value}"))?);
+                }
                 i += 1;
             }
             "-e" | "--" => {
@@ -230,9 +254,10 @@ fn load_from_slice(
         }
     }
 
-    if let Some(font) = env_font.filter(|v| !v.is_empty()) {
+    if let Some(font) = font.or(env_font.filter(|v| !v.is_empty())) {
         config.font = Some(font);
     }
+    config.font_size = font_size.unwrap_or(config.font_size);
     config.command = command;
     Ok(CliAction::Run(Box::new(config)))
 }
@@ -271,12 +296,12 @@ impl Config {
                     }
                     true
                 }
-                "font-size" => match val.parse::<u32>() {
-                    Ok(v) if (6..=96).contains(&v) => {
+                "font-size" => match parse_font_size(val) {
+                    Some(v) => {
                         self.font_size = v;
                         true
                     }
-                    _ => false,
+                    None => false,
                 },
                 "width" | "window-width" => match val.parse::<i32>() {
                     Ok(v) if (160..=7680).contains(&v) => {
@@ -415,6 +440,10 @@ fn unquote(s: &str) -> &str {
     }
 }
 
+fn parse_font_size(s: &str) -> Option<u32> {
+    s.parse().ok().filter(|v| (6..=96).contains(v))
+}
+
 fn parse_bool(s: &str) -> Option<bool> {
     match s.to_ascii_lowercase().as_str() {
         "true" | "on" | "yes" | "1" => Some(true),
@@ -525,5 +554,30 @@ color15 = #fefefe
             CliAction::Version
         );
         assert!(load_from_slice(&["--bogus".into()], None, None).is_err());
+
+        let load = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            load_from_slice(&args, None, Some("Env Mono".into()))
+        };
+        for args in [
+            &["--font", "Some Mono", "--font-size", "20", "-e", "sh"][..],
+            &["--font=Some Mono", "--font-size=20", "--", "sh"],
+        ] {
+            let CliAction::Run(cfg) = load(args).unwrap() else {
+                panic!("expected Run");
+            };
+            assert_eq!(cfg.font.as_deref(), Some("Some Mono"));
+            assert_eq!((cfg.font_size, cfg.command), (20, vec!["sh".to_string()]));
+        }
+        assert_eq!(load(&["--list-fonts"]).unwrap(), CliAction::ListFonts);
+        for bad in [
+            &["--font"][..],
+            &["--font="],
+            &["--font-size", "5"],
+            &["--font-size=x"],
+            &["--fontx", "a"],
+        ] {
+            assert!(load(bad).is_err(), "{bad:?}");
+        }
     }
 }

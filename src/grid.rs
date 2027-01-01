@@ -1,4 +1,5 @@
-use arrayvec::ArrayString;
+use crate::cell::History;
+pub use crate::cell::{Cell, Color, Style};
 use std::{
     collections::VecDeque,
     ops::{Deref, DerefMut},
@@ -20,88 +21,14 @@ static WIDTHS: LazyLock<Box<[u8]>> = LazyLock::new(|| {
         .collect()
 });
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Color {
-    Default,
-    Indexed(u8),
-    Rgb(u8, u8, u8),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Style {
-    pub fg: Color,
-    pub bg: Color,
-    pub ul: Color,
-    pub dim: bool,
-    pub italic: bool,
-    pub strike: bool,
-    pub hidden: bool,
-    pub bold: bool,
-    pub underline: bool,
-    pub inverse: bool,
-}
-impl Default for Style {
-    fn default() -> Self {
-        Self {
-            fg: Color::Default,
-            bg: Color::Default,
-            ul: Color::Default,
-            dim: false,
-            italic: false,
-            strike: false,
-            hidden: false,
-            bold: false,
-            underline: false,
-            inverse: false,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Cell {
-    /// Base character and combining marks. A Kitty placeholder needs at most 16 bytes.
-    pub text: ArrayString<24>,
-    pub width: u8,
-    pub wrapped: bool,
-    pub style: Style,
-}
-impl Cell {
-    pub fn blank(bg: Color) -> Self {
-        Self {
-            style: Style {
-                bg,
-                ..Style::default()
-            },
-            ..Self::default()
-        }
-    }
-    #[inline(always)]
-    pub fn reset_blank(&mut self, bg: Color) {
-        self.text.clear();
-        self.width = 1;
-        self.wrapped = false;
-        self.style = Style {
-            bg,
-            ..Style::default()
-        };
-    }
-}
-impl Default for Cell {
-    fn default() -> Self {
-        Self {
-            text: ArrayString::new(),
-            width: 1,
-            wrapped: false,
-            style: Style::default(),
-        }
-    }
-}
-
 /// A line of cells. Two rows with the same stamp have the same content, in any grid, so snapshots
 /// and the renderer skip rows they already hold. The stamp moves with the row when it scrolls.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Row {
     cells: Vec<Cell>,
+    /// Cells from here on are blank, in the default color. Most lines are short, and clearing,
+    /// copying and storing them stops here.
+    used: usize,
     pub stamp: u64,
 }
 impl Row {
@@ -111,8 +38,9 @@ impl Row {
             if self.stamp == src.stamp && self.cells.len() == cols {
                 return false;
             }
-            self.cells.clear();
-            self.cells.extend_from_slice(&src.cells);
+            self.set_len(cols);
+            self.cells[..src.used].copy_from_slice(&src.cells[..src.used]);
+            self.shrink_used(src.used);
             self.stamp = src.stamp;
         } else {
             self.cells.clear();
@@ -122,22 +50,82 @@ impl Row {
         }
         true
     }
+    /// The same for a line of the history.
+    fn sync_from_history(
+        &mut self,
+        history: &History,
+        line: usize,
+        cols: usize,
+        stamps: &mut Stamps,
+    ) -> bool {
+        let (stamp, len) = history.info(line);
+        if len == cols && self.stamp == stamp && self.cells.len() == cols {
+            return false;
+        }
+        self.cells.clear();
+        history.read(line, &mut self.cells);
+        if len == cols {
+            self.cells.resize(cols, Cell::default());
+            self.used = cols;
+            self.stamp = stamp;
+        } else {
+            self.cells.truncate(cols);
+            self.fit(cols, stamps);
+        }
+        true
+    }
+    fn set_len(&mut self, cols: usize) {
+        if self.cells.len() != cols {
+            self.cells.resize(cols, Cell::default());
+            self.used = self.used.min(cols);
+        }
+    }
+    /// Blank the cells between `used` and the previous end.
+    #[inline(always)]
+    fn shrink_used(&mut self, used: usize) {
+        if used < self.used {
+            self.cells[used..self.used].fill(Cell::default());
+        }
+        self.used = used;
+    }
     fn fit(&mut self, cols: usize, stamps: &mut Stamps) {
         self.cells.resize(cols, Cell::default());
-        if self.cells[cols - 1].width == 2 {
+        if self.cells[cols - 1].width() == 2 {
             self.cells[cols - 1] = Cell::default();
         }
+        self.used = cols;
         self.stamp = stamps.next();
     }
     /// Turn into an empty line, reusing the allocation.
+    #[inline]
     fn blank(&mut self, cols: usize, bg: Color, stamps: &mut Stamps) {
-        if self.cells.len() != cols {
-            self.cells.resize(cols, Cell::default());
-        }
-        for cell in &mut self.cells {
-            cell.reset_blank(bg);
+        self.set_len(cols);
+        if bg == Color::DEFAULT {
+            self.shrink_used(0);
+        } else {
+            self.cells.fill(Cell::blank(bg));
+            self.used = cols;
         }
         self.stamp = stamps.next();
+    }
+    /// Blank a part of the line.
+    fn erase(&mut self, range: std::ops::Range<usize>, bg: Color) {
+        if bg == Color::DEFAULT && range.end >= self.used {
+            self.shrink_used(self.used.min(range.start));
+        } else {
+            self[range].fill(Cell::blank(bg));
+        }
+    }
+    /// Cells that may show something.
+    #[inline(always)]
+    pub fn used(&self) -> &[Cell] {
+        &self.cells[..self.used]
+    }
+    /// Writable cells for text that ends before column `end`.
+    #[inline(always)]
+    fn text_until(&mut self, end: usize) -> &mut [Cell] {
+        self.used = self.used.max(end);
+        &mut self.cells
     }
 }
 /// Source of row stamps. Every grid has its own range, so stamps are unique across grids without
@@ -161,27 +149,29 @@ impl PartialEq for Row {
     }
 }
 impl Deref for Row {
-    type Target = Vec<Cell>;
-    fn deref(&self) -> &Vec<Cell> {
+    type Target = [Cell];
+    #[inline(always)]
+    fn deref(&self) -> &[Cell] {
         &self.cells
     }
 }
 impl DerefMut for Row {
-    fn deref_mut(&mut self) -> &mut Vec<Cell> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [Cell] {
+        self.used = self.cells.len();
         &mut self.cells
     }
 }
 
 fn blank_rows(cols: usize, rows: usize, stamps: &mut Stamps) -> VecDeque<Row> {
     (0..rows)
-        .map(|_| blank_row(cols, Color::Default, stamps))
+        .map(|_| blank_row(cols, Color::DEFAULT, stamps))
         .collect()
 }
 fn blank_row(cols: usize, bg: Color, stamps: &mut Stamps) -> Row {
-    Row {
-        cells: vec![Cell::blank(bg); cols],
-        stamp: stamps.next(),
-    }
+    let mut row = Row::default();
+    row.blank(cols, bg, stamps);
+    row
 }
 
 #[derive(Debug)]
@@ -208,13 +198,36 @@ pub struct Grid {
     pub origin: bool,
     pub cursor_visible: bool,
     pub has_text: bool,
-    pub scrollback: VecDeque<Row>,
+    pub scrollback: History,
     pub scrollback_limit: usize,
     pub scroll_offset: usize,
     pub scroll_top: usize,
     pub scroll_bottom: usize,
     pub wrap_pending: bool,
 }
+/// First character of `bytes` and its size, if it is valid UTF-8 or a single ASCII character
+/// between others.
+#[inline(always)]
+fn decode(bytes: &[u8]) -> Option<(char, usize)> {
+    let next = |i: usize| match bytes.get(i) {
+        Some(b @ 0x80..=0xbf) => Some(u32::from(b & 0x3f)),
+        _ => None,
+    };
+    let first = u32::from(*bytes.first()?);
+    // The smallest character of each size rules out overlong forms, `from_u32` the rest.
+    let (ch, least, size) = match first {
+        0xe0..=0xef => (first << 12 & 0xf000 | next(1)? << 6 | next(2)?, 0x800, 3),
+        0xc2..=0xdf => (first << 6 & 0x7c0 | next(1)?, 0x80, 2),
+        0xf0..=0xf4 => {
+            let low = next(1)? << 12 | next(2)? << 6 | next(3)?;
+            (first << 18 & 0x1c_0000 | low, 0x1_0000, 4)
+        }
+        0x20..=0x7e if bytes.get(1).is_some_and(|b| *b >= 0x80) => (first, 0, 1),
+        _ => return None,
+    };
+    Some((char::from_u32(ch).filter(|_| ch >= least)?, size))
+}
+
 impl Grid {
     /// Mark a row as changed. Has to follow every direct change to its cells.
     #[inline(always)]
@@ -278,15 +291,17 @@ impl Grid {
         dst.rows = self.rows;
         dst.cells.truncate(self.rows);
         while dst.cells.len() < self.rows {
-            dst.cells.push_back(Row {
-                cells: Vec::new(),
-                stamp: 0,
-            });
+            dst.cells.push_back(Row::default());
         }
         let mut copied = 0;
-        let history = self.scrollback.range(self.scrollback.len() - off..);
-        for (row, src) in dst.cells.iter_mut().zip(history.chain(&self.cells)) {
-            copied += usize::from(row.sync_from(src, self.cols, &mut dst.stamps));
+        for (y, row) in dst.cells.iter_mut().enumerate() {
+            let changed = if y < off {
+                let line = self.scrollback.len() - off + y;
+                row.sync_from_history(&self.scrollback, line, self.cols, &mut dst.stamps)
+            } else {
+                row.sync_from(&self.cells[y - off], self.cols, &mut dst.stamps)
+            };
+            copied += usize::from(changed);
         }
         dst.images.clear();
         for p in &self.images {
@@ -336,7 +351,7 @@ impl Grid {
             images: vec![],
             hold_removed: false,
             placed_at: None,
-            erase_bg: Color::Default,
+            erase_bg: Color::DEFAULT,
             keyboard_flags: 0,
             keyboard_stack: Default::default(),
             cursor_shape: 0,
@@ -344,7 +359,7 @@ impl Grid {
             origin: false,
             cursor_visible: true,
             has_text: false,
-            scrollback: VecDeque::new(),
+            scrollback: History::default(),
             scrollback_limit,
             scroll_offset: 0,
             scroll_top: 0,
@@ -385,36 +400,24 @@ impl Grid {
         let bg = self.erase_bg;
         let lines = count.min(self.scroll_bottom - self.scroll_top + 1);
         for _ in 0..lines {
-            let removed = if full_screen {
-                self.cells.pop_front().unwrap()
-            } else {
-                self.cells.remove(self.scroll_top).unwrap()
-            };
-            let mut blank = if full_screen && self.scrollback_limit > 0 {
-                let recycled = if self.scrollback.len() == self.scrollback_limit {
-                    self.scrollback.pop_front()
-                } else {
-                    None
-                };
-                self.scrollback.push_back(removed);
-                recycled.unwrap_or_else(|| Row {
-                    cells: Vec::with_capacity(self.cols),
-                    stamp: 0,
-                })
-            } else {
-                removed
-            };
-            blank.blank(self.cols, bg, &mut self.stamps);
             if full_screen {
-                self.cells.push_back(blank);
+                // The line on top becomes the new one at the bottom, while it is still cached.
+                let mut row = self.cells.pop_front().unwrap();
+                let cells = &row.cells[..row.used];
+                self.scrollback
+                    .push(cells, row.cells.len(), row.stamp, self.scrollback_limit);
+                row.blank(self.cols, bg, &mut self.stamps);
+                self.cells.push_back(row);
             } else {
-                self.cells.insert(self.scroll_bottom, blank);
+                let mut row = self.cells.remove(self.scroll_top).unwrap();
+                row.blank(self.cols, bg, &mut self.stamps);
+                self.cells.insert(self.scroll_bottom, row);
             }
         }
         if full_screen && self.scrollback_limit > 0 && self.scroll_offset > 0 {
             self.scroll_offset = (self.scroll_offset + lines).min(self.scrollback.len());
         }
-        self.has_text |= self.erase_bg != Color::Default;
+        self.has_text |= self.erase_bg != Color::DEFAULT;
     }
     pub fn scroll_down(&mut self, count: usize) {
         if !self.images.is_empty() {
@@ -430,7 +433,7 @@ impl Grid {
             removed.blank(self.cols, bg, &mut self.stamps);
             self.cells.insert(self.scroll_top, removed);
         }
-        self.has_text |= self.erase_bg != Color::Default;
+        self.has_text |= self.erase_bg != Color::DEFAULT;
     }
     pub fn linefeed(&mut self) {
         self.wrap_pending = false;
@@ -444,7 +447,7 @@ impl Grid {
     pub fn put_ascii(&mut self, mut bytes: &[u8], style: Style) {
         while !bytes.is_empty() {
             if self.autowrap && self.wrap_pending {
-                self.cells[self.cursor_y][self.cols - 1].wrapped = true;
+                self.cells[self.cursor_y][self.cols - 1].set_wrapped();
                 self.cursor_x = 0;
                 self.linefeed();
             }
@@ -454,22 +457,15 @@ impl Grid {
             let bg = self.erase_bg;
             let row = &mut self.cells[self.cursor_y];
             row.stamp = self.stamps.next();
-            if x > 0 && row[x].width == 0 {
-                row[x - 1].reset_blank(bg);
+            let row = &mut row.text_until((x + take + 1).min(cols))[..cols];
+            if x > 0 && row[x].is_spacer() {
+                row[x - 1] = Cell::blank(bg);
             }
-            if x + take < cols && row[x + take].width == 0 {
-                row[x + take].reset_blank(bg);
+            if x + take < cols && row[x + take].is_spacer() {
+                row[x + take] = Cell::blank(bg);
             }
             for (cell, &b) in row[x..x + take].iter_mut().zip(&bytes[..take]) {
-                let single = [b];
-                cell.text.clear();
-                // SAFETY: `bytes` only contains printable ASCII (0x20..=0x7e), valid 1-byte UTF-8.
-                let _ = cell
-                    .text
-                    .try_push_str(unsafe { std::str::from_utf8_unchecked(&single) });
-                cell.width = 1;
-                cell.wrapped = false;
-                cell.style = style;
+                *cell = Cell::ascii(b, style);
             }
             self.has_text = true;
             bytes = &bytes[take..];
@@ -478,12 +474,7 @@ impl Grid {
                 self.wrap_pending = self.autowrap;
                 if !self.autowrap {
                     if let Some(&last) = bytes.last() {
-                        let cell = &mut self.cells[self.cursor_y][cols - 1];
-                        cell.text.clear();
-                        cell.text.push(last as char);
-                        cell.width = 1;
-                        cell.wrapped = false;
-                        cell.style = style;
+                        self.cells[self.cursor_y][cols - 1] = Cell::ascii(last, style);
                     }
                     break;
                 }
@@ -492,61 +483,63 @@ impl Grid {
             }
         }
     }
-    /// Same result as `put` for every character, one row segment at a time.
-    pub fn put_str(&mut self, text: &str, style: Style) {
+    /// Print the characters that `bytes` start with, with the same result as `put` for each, one
+    /// row segment at a time. Stops at control characters, invalid or incomplete UTF-8, and at
+    /// longer ASCII, which `put_ascii` does better. Returns the bytes used and the last character.
+    pub fn put_utf8(&mut self, bytes: &[u8], style: Style) -> (usize, Option<char>) {
         let widths = &**WIDTHS;
         let width = |ch: char| match widths.get(ch as usize) {
             Some(&w) => usize::from(w),
             None => char_width(ch),
         };
         let (cols, bg) = (self.cols, self.erase_bg);
-        let mut chars = text.chars();
-        let mut next = chars.next();
-        while let Some(first) = next {
+        let (mut at, mut last) = (0, None);
+        let mut next = decode(bytes);
+        while let Some((first, size)) = next {
             let mut w = width(first);
             if w == 0 || self.wrap_pending || self.cursor_x + w > cols {
                 self.put(first, style);
-                next = chars.next();
+                at += size;
+                last = Some(first);
+                next = decode(&bytes[at..]);
                 continue;
             }
             self.touch(self.cursor_y);
             let row = &mut self.cells[self.cursor_y];
+            let used = &mut row.used;
             let row = &mut row.cells[..cols];
             let mut x = self.cursor_x;
-            if x > 0 && row[x].width == 0 {
+            if x > 0 && row[x].is_spacer() {
                 row[x - 1] = Cell::blank(bg);
             }
-            let mut ch = first;
+            let (mut ch, mut size) = (first, size);
             loop {
-                let cell = &mut row[x];
-                cell.text.clear();
-                cell.text.push(ch);
-                cell.width = w as u8;
-                cell.wrapped = false;
-                cell.style = style;
+                row[x] = Cell::new(ch, w, style);
                 if w == 2 {
-                    let cell = &mut row[x + 1];
-                    cell.text.clear();
-                    cell.width = 0;
-                    cell.wrapped = false;
-                    cell.style = style;
+                    row[x + 1] = Cell::spacer(style);
                 }
                 x += w;
-                next = chars.next();
-                let Some(following) = next else { break };
+                at += size;
+                next = decode(&bytes[at..]);
+                let Some((following, bytes)) = next else {
+                    break;
+                };
                 w = width(following);
                 if w == 0 || x + w > cols {
                     break;
                 }
-                ch = following;
+                (ch, size) = (following, bytes);
             }
-            if x < cols && row[x].width == 0 {
+            last = Some(ch);
+            if x < cols && row[x].is_spacer() {
                 row[x] = Cell::blank(bg);
             }
+            *used = (*used).max((x + 1).min(cols));
             self.has_text = true;
             self.cursor_x = x.min(cols - 1);
             self.wrap_pending = x >= cols && self.autowrap;
         }
+        (at, last)
     }
     pub fn put(&mut self, ch: char, style: Style) {
         let width = char_width(ch);
@@ -556,17 +549,17 @@ impl Grid {
             } else {
                 self.cursor_x.saturating_sub(1)
             };
-            if self.cells[self.cursor_y][x].width == 0 {
+            if self.cells[self.cursor_y][x].is_spacer() {
                 x = x.saturating_sub(1);
             }
-            let _ = self.cells[self.cursor_y][x].text.try_push(ch);
+            self.cells[self.cursor_y][x].push(ch);
             self.touch(self.cursor_y);
             self.has_text = true;
             return;
         }
         let width = width.min(self.cols);
         if self.autowrap && (self.wrap_pending || self.cursor_x + width > self.cols) {
-            self.cells[self.cursor_y][self.cols - 1].wrapped = true;
+            self.cells[self.cursor_y][self.cols - 1].set_wrapped();
             self.cursor_x = 0;
             self.linefeed();
         }
@@ -575,27 +568,15 @@ impl Grid {
         }
         let x = self.cursor_x;
         let row = &mut self.cells[self.cursor_y];
-        if x > 0 && row[x].width == 0 {
+        if x > 0 && row[x].is_spacer() {
             row[x - 1] = Cell::blank(self.erase_bg);
         }
-        if x + width < self.cols && row[x + width].width == 0 {
+        if x + width < self.cols && row[x + width].is_spacer() {
             row[x + width] = Cell::blank(self.erase_bg);
         }
-        let mut text = ArrayString::new();
-        text.push(ch);
-        self.cells[self.cursor_y][self.cursor_x] = Cell {
-            text,
-            width: width as u8,
-            wrapped: false,
-            style,
-        };
+        row[x] = Cell::new(ch, width, style);
         if width == 2 {
-            self.cells[self.cursor_y][self.cursor_x + 1] = Cell {
-                text: ArrayString::new(),
-                width: 0,
-                wrapped: false,
-                style,
-            };
+            row[x + 1] = Cell::spacer(style);
         }
         self.touch(self.cursor_y);
         self.has_text = true;
@@ -612,10 +593,13 @@ impl Grid {
             2 => (0, self.cols),
             _ => (self.cursor_x, self.cols),
         };
-        self.cells[self.cursor_y][start.min(self.cols)..end.min(self.cols)]
-            .fill(Cell::blank(self.erase_bg));
+        self.cells[self.cursor_y].erase(start..end, self.erase_bg);
         self.touch(self.cursor_y);
-        self.has_text |= self.erase_bg != Color::Default;
+        self.has_text |= self.erase_bg != Color::DEFAULT;
+    }
+    pub fn erase_chars(&mut self, columns: std::ops::Range<usize>, bg: Color) {
+        self.cells[self.cursor_y].erase(columns, bg);
+        self.touch(self.cursor_y);
     }
     pub fn insert_chars(&mut self, count: usize) {
         let x = self.cursor_x;
@@ -623,7 +607,7 @@ impl Grid {
         self.cells[self.cursor_y][x..].rotate_right(n);
         self.cells[self.cursor_y][x..x + n].fill(Cell::blank(self.erase_bg));
         self.touch(self.cursor_y);
-        self.has_text |= self.erase_bg != Color::Default;
+        self.has_text |= self.erase_bg != Color::DEFAULT;
     }
     pub fn delete_chars(&mut self, count: usize) {
         let x = self.cursor_x;
@@ -631,7 +615,7 @@ impl Grid {
         self.cells[self.cursor_y][x..].rotate_left(n);
         self.cells[self.cursor_y][self.cols - n..].fill(Cell::blank(self.erase_bg));
         self.touch(self.cursor_y);
-        self.has_text |= self.erase_bg != Color::Default;
+        self.has_text |= self.erase_bg != Color::DEFAULT;
     }
     pub fn insert_lines(&mut self, count: usize) {
         if !(self.scroll_top..=self.scroll_bottom).contains(&self.cursor_y) {
@@ -647,7 +631,7 @@ impl Grid {
             let blank = blank_row(self.cols, self.erase_bg, &mut self.stamps);
             self.cells.insert(self.cursor_y, blank);
         }
-        self.has_text |= self.erase_bg != Color::Default;
+        self.has_text |= self.erase_bg != Color::DEFAULT;
     }
     pub fn delete_lines(&mut self, count: usize) {
         if !(self.scroll_top..=self.scroll_bottom).contains(&self.cursor_y) {
@@ -663,7 +647,7 @@ impl Grid {
             let blank = blank_row(self.cols, self.erase_bg, &mut self.stamps);
             self.cells.insert(self.scroll_bottom, blank);
         }
-        self.has_text |= self.erase_bg != Color::Default;
+        self.has_text |= self.erase_bg != Color::DEFAULT;
     }
     pub fn erase_display(&mut self, mode: usize) {
         match mode {
@@ -674,14 +658,14 @@ impl Grid {
             2 => {
                 self.images.clear();
                 for row in &mut self.cells {
-                    row.fill(Cell::blank(self.erase_bg));
+                    row.erase(0..self.cols, self.erase_bg);
                     row.stamp = self.stamps.next();
                 }
-                self.has_text = self.erase_bg != Color::Default;
+                self.has_text = self.erase_bg != Color::DEFAULT;
             }
             1 => {
                 for y in 0..self.cursor_y {
-                    self.cells[y].fill(Cell::blank(self.erase_bg));
+                    self.cells[y].erase(0..self.cols, self.erase_bg);
                     self.touch(y);
                 }
                 self.erase_line(1);
@@ -689,7 +673,7 @@ impl Grid {
             _ => {
                 self.erase_line(0);
                 for y in self.cursor_y + 1..self.rows {
-                    self.cells[y].fill(Cell::blank(self.erase_bg));
+                    self.cells[y].erase(0..self.cols, self.erase_bg);
                     self.touch(y);
                 }
             }
@@ -697,27 +681,21 @@ impl Grid {
     }
 }
 
-impl Style {
-    #[cfg(test)]
-    pub fn colors(self) -> ((u8, u8, u8), (u8, u8, u8)) {
-        crate::config::Palette::DEFAULT.style_colors(self)
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
     /// Parsing speed is bound by writing cells to the scrollback. Measure before growing this.
     #[test]
     fn cell_stays_small() {
-        assert!(size_of::<Cell>() <= 52);
+        assert_eq!(size_of::<Cell>(), 16);
     }
     #[test]
     fn wide_and_combining() {
         let mut g = Grid::new(4, 2, 2);
         g.put('界', Style::default());
         g.put('\u{301}', Style::default());
-        assert_eq!(g.cells[0][0].text.as_str(), "界\u{301}");
-        assert_eq!(g.cells[0][1].width, 0);
+        assert_eq!(g.cells[0][0].text().as_str(), "界\u{301}");
+        assert_eq!(g.cells[0][1].width(), 0);
     }
     #[test]
     fn scrollback_is_bounded() {
@@ -734,11 +712,11 @@ mod tests {
         g.cursor_x = 0;
         g.put('b', Style::default());
         g.scroll_up(1);
-        assert_eq!(g.cells[0][0].text.as_str(), "b");
-        assert_eq!(g.scrollback[0][0].text.as_str(), "a");
+        assert_eq!(g.cells[0][0].text().as_str(), "b");
+        assert_eq!(g.scrollback.text(0), "a");
         g.scroll_up(1);
-        assert_eq!(g.scrollback[0][0].text.as_str(), "b");
-        assert!(g.cells[1][0].text.is_empty());
+        assert_eq!(g.scrollback.text(0), "b");
+        assert!(g.cells[1][0].is_empty());
     }
     #[test]
     fn snapshot_excludes_scrollback() {
@@ -747,7 +725,7 @@ mod tests {
         g.scroll_up(1);
         let visible = g.visible_snapshot();
         assert_eq!(g.scrollback.len(), 1);
-        assert!(visible.scrollback.is_empty());
+        assert!(visible.scrollback.len() == 0);
         assert_eq!(visible.cells, g.cells);
     }
     #[test]
@@ -765,9 +743,9 @@ mod tests {
         g.put('b', Style::default());
         g.cursor_x = 1;
         g.insert_chars(1);
-        assert_eq!(g.cells[0][2].text.as_str(), "b");
+        assert_eq!(g.cells[0][2].text().as_str(), "b");
         g.delete_chars(1);
-        assert_eq!(g.cells[0][1].text.as_str(), "b");
+        assert_eq!(g.cells[0][1].text().as_str(), "b");
     }
     #[test]
     fn scrollback_view_and_anchor() {
@@ -784,7 +762,7 @@ mod tests {
         g.visible_snapshot_into(&mut snap);
         assert_eq!(snap.scroll_offset, 2);
         assert!(!snap.cursor_visible);
-        let top_char = snap.cells[0][0].text.as_str().to_owned();
+        let top_char = snap.cells[0][0].text().as_str().to_owned();
         assert_eq!(top_char, "b");
 
         // Scrolling more output keeps viewport anchored to the same line.
@@ -793,13 +771,13 @@ mod tests {
         g.put('e', Style::default());
         g.linefeed();
         g.visible_snapshot_into(&mut snap);
-        assert_eq!(snap.cells[0][0].text.as_str(), "b");
+        assert_eq!(snap.cells[0][0].text().as_str(), "b");
 
         // Resizing while scrolled handles narrower width safely.
         g.resize(2, 2);
         g.visible_snapshot_into(&mut snap);
         assert_eq!(snap.cols, 2);
-        assert_eq!(snap.cells[0][0].text.as_str(), "b");
+        assert_eq!(snap.cells[0][0].text().as_str(), "b");
 
         // Reset returns to live bottom.
         assert!(g.reset_scroll_view());
@@ -835,7 +813,7 @@ mod tests {
 
     /// Bulk text has to behave exactly like one `put` per character.
     #[test]
-    fn put_str_matches_put() {
+    fn put_utf8_matches_put() {
         let alphabet: Vec<char> = "ab漢字かな│é\u{301}\u{200d}\u{3000}😀🇯\u{fe0f}\u{85}"
             .chars()
             .collect();
@@ -848,7 +826,7 @@ mod tests {
             let (cols, rows) = (1 + rand(9), 1 + rand(3));
             let mut a = Grid::new(cols, rows, 5);
             a.autowrap = round % 5 != 0;
-            a.erase_bg = Color::Indexed(3);
+            a.erase_bg = Color::indexed(3);
             let mut b = Grid::new(cols, rows, 5);
             (b.autowrap, b.erase_bg) = (a.autowrap, a.erase_bg);
             for _ in 0..6 {
@@ -861,15 +839,55 @@ mod tests {
                         (g.cursor_x, g.wrap_pending) = (at, false);
                     }
                 }
-                a.put_str(&text, Style::default());
+                let mut rest = text.as_bytes();
+                while !rest.is_empty() {
+                    let mut used = a.put_utf8(rest, Style::default()).0;
+                    if used == 0 {
+                        a.put_ascii(&rest[..1], Style::default());
+                        used = 1;
+                    }
+                    rest = &rest[used..];
+                }
                 text.chars().for_each(|c| b.put(c, Style::default()));
                 assert_eq!(a.cells, b.cells, "{cols}x{rows} {text:?}");
-                assert_eq!(a.scrollback, b.scrollback);
+                let lines = |g: &Grid| {
+                    (0..g.scrollback.len())
+                        .map(|i| g.scrollback.text(i))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(lines(&a), lines(&b));
                 assert_eq!(
                     (a.cursor_x, a.cursor_y, a.wrap_pending),
                     (b.cursor_x, b.cursor_y, b.wrap_pending),
                     "{cols}x{rows} {text:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn decode_agrees_with_the_standard_library() {
+        for a in 0x7f..=0xffu8 {
+            for b in (0..=0xff)
+                .step_by(3)
+                .chain([0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0])
+            {
+                for tail in [
+                    &b""[..],
+                    b"\x80",
+                    b"\xbf\x80",
+                    b"\x80\xbf",
+                    b"a",
+                    b"\xbf\xc0",
+                ] {
+                    let bytes = [&[a, b], tail].concat();
+                    let valid = match std::str::from_utf8(&bytes) {
+                        Ok(s) => s,
+                        Err(e) => std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap(),
+                    };
+                    let expected = valid.chars().next().filter(|c| *c as u32 >= 0x80);
+                    assert_eq!(decode(&bytes).map(|d| d.0), expected, "{bytes:x?}");
+                }
             }
         }
     }
@@ -882,18 +900,18 @@ mod tests {
         t.feed(b"hello", &mut vec![]);
         assert!(t.grid.has_text);
         t.grid.visible_snapshot_into(&mut snap);
-        assert_eq!(snap.cells[0][0].text.as_str(), "h");
+        assert_eq!(snap.cells[0][0].text().as_str(), "h");
         // Enter alternate screen without copying stale primary rows.
         t.feed(b"\x1b[?1049h", &mut vec![]);
         assert!(!t.grid.has_text);
         t.grid.visible_snapshot_into(&mut snap);
-        assert!(snap.cells[0][0].text.is_empty());
+        assert!(snap.cells[0][0].is_empty());
         t.feed(b"world", &mut vec![]);
         t.grid.visible_snapshot_into(&mut snap);
-        assert_eq!(snap.cells[0][0].text.as_str(), "w");
+        assert_eq!(snap.cells[0][0].text().as_str(), "w");
         // Leave alternate screen -> primary text reappears.
         t.feed(b"\x1b[?1049l", &mut vec![]);
         t.grid.visible_snapshot_into(&mut snap);
-        assert_eq!(snap.cells[0][0].text.as_str(), "h");
+        assert_eq!(snap.cells[0][0].text().as_str(), "h");
     }
 }

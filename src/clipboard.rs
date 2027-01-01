@@ -81,12 +81,12 @@ pub struct Selection {
 
 fn cell_class(g: &Grid, row: usize, col: usize) -> u8 {
     let cells = &g.cells[row];
-    let c = if cells[col].width == 0 {
+    let c = if cells[col].is_spacer() {
         &cells[col.saturating_sub(1)]
     } else {
         &cells[col]
     };
-    let Some(ch) = c.text.chars().next() else {
+    let Some(ch) = c.first() else {
         return 0;
     };
     if ch.is_whitespace() {
@@ -184,10 +184,10 @@ impl Selection {
         let mut start = if row == first { left } else { 0 };
         let mut end = if row == last { right + 1 } else { g.cols };
         let cells = &g.cells[row];
-        if cells[start].width == 0 {
+        if cells[start].is_spacer() {
             start = start.saturating_sub(1)
         }
-        if cells[end - 1].width == 2 {
+        if cells[end - 1].width() == 2 {
             end = (end + 1).min(g.cols)
         }
         Some(start..end)
@@ -202,18 +202,18 @@ impl Selection {
             let row = &g.cells[y];
             let mut padding = 0;
             for cell in &row[range] {
-                if cell.width == 0 {
+                if cell.is_spacer() {
                     continue;
                 }
-                if cell.text.is_empty() {
+                if cell.is_empty() {
                     padding += 1;
                     continue;
                 }
                 result.extend(std::iter::repeat_n(' ', padding));
                 padding = 0;
-                result.push_str(cell.text.as_str());
+                result.push_str(cell.text().as_str());
             }
-            if y < last_row && !row[g.cols - 1].wrapped {
+            if y < last_row && !row[g.cols - 1].wrapped() {
                 result.push('\n')
             }
         }

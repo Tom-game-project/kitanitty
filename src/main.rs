@@ -1,17 +1,24 @@
+mod cell;
 mod clipboard;
 mod config;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod damage;
 #[cfg(all(test, target_os = "linux"))]
 mod flicker;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod fonts;
 mod graphics;
 mod grid;
+mod inflate;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod io;
 mod keys;
 mod kitty;
+mod payload;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod pty;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod pump;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod quads;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -19,13 +26,20 @@ mod render;
 mod sixel;
 mod terminal;
 mod transfer;
+mod unfilter;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod wait;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use config::CliAction;
     use io::{ControlMsg, Mailbox, WakePipe};
     use render::{Event, Renderer};
-    use std::sync::{Arc, mpsc};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+        mpsc,
+    };
 
     let cfg = match config::load_from_env_and_args() {
         Ok(CliAction::Run(cfg)) => cfg,
@@ -37,17 +51,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("kitanitty {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
+        Ok(CliAction::ListFonts) => {
+            for name in fonts::list() {
+                println!("{name}");
+            }
+            return Ok(());
+        }
         Err(msg) => {
             eprintln!("kitanitty: {msg}");
             std::process::exit(2);
         }
     };
 
-    let mut renderer = Renderer::from_config(&cfg)?;
-    let (cols, rows) = renderer.grid_dims();
-    let cell_w = renderer.cell_w as usize;
-    let cell_h = renderer.cell_h as usize;
-    let wake_event = renderer.wake_event();
+    // Creating the window takes most of the start. The shell gets ready meanwhile.
+    let mut fonts = fonts::Fonts::new(&cfg)?;
+    let expected = Renderer::expected_size(&cfg, &mut fonts);
+    let [cols, rows, cell_w, cell_h] = expected;
     let pty = pty::Pty::spawn_with(
         cols as u16,
         rows as u16,
@@ -58,18 +77,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &cfg.term,
     )?;
     let wake_pipe = Arc::new(WakePipe::new()?);
+    // Wakes this thread, like `wake_pipe` wakes the I/O thread.
+    let frame_pipe = Arc::new(WakePipe::new()?);
     let mailbox = Arc::new(Mailbox::default());
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<ControlMsg>();
     let mut terminal = terminal::Terminal::new(cols, rows, cfg.scrollback);
     terminal.set_cell_size(cell_w, cell_h);
     terminal.palette = cfg.palette;
     terminal.osc52 = cfg.osc52;
+    // For systems where only SDL can wait. Until there is a window, frames wait in the mailbox.
+    let wake_event = Arc::new(AtomicU32::new(u32::MAX));
     {
         let (pipe, mailbox) = (Arc::clone(&wake_pipe), Arc::clone(&mailbox));
+        let (wake_event, frame_pipe) = (Arc::clone(&wake_event), Arc::clone(&frame_pipe));
         std::thread::spawn(move || {
             io::run(terminal, &pty, &pipe, ctrl_rx, &mailbox, || {
-                render::push_wake_event(wake_event)
+                frame_pipe.notify();
+                render::push_wake_event(wake_event.load(Ordering::Acquire))
             });
+        });
+    }
+    let send_ctrl = |msg: ControlMsg| {
+        let _ = ctrl_tx.send(msg);
+        wake_pipe.notify();
+    };
+
+    let mut renderer = Renderer::with_fonts(&cfg, fonts)?;
+    wake_event.store(renderer.wake_event(), Ordering::Release);
+    let (cols, rows) = renderer.grid_dims();
+    let (cell_w, cell_h) = (renderer.cell_w as usize, renderer.cell_h as usize);
+    if [cols, rows, cell_w, cell_h] != expected {
+        send_ctrl(ControlMsg::Resize {
+            cols,
+            rows,
+            cell_w,
+            cell_h,
         });
     }
 
@@ -81,13 +123,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut on_alt = false;
     let mut visible = grid::Grid::new(cols, rows, 0);
     visible.set_cell_size(cell_w, cell_h);
-    renderer.update_ime_rect(&visible);
-    renderer.draw(&visible);
-
-    let send_ctrl = |msg: ControlMsg| {
-        let _ = ctrl_tx.send(msg);
-        wake_pipe.notify();
-    };
+    let mut shown = false;
 
     loop {
         let Ok(latest) = mailbox.take() else {
@@ -123,17 +159,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(clip) = frame.clipboard {
                 let _ = clipboard::set(&clip);
             }
-            if changed {
-                renderer.update_ime_rect(&visible);
+            if changed || !shown {
+                shown = true;
                 renderer.draw(&visible);
             }
             // Always drain pending SDL input even during continuous output bursts.
             wait_ms = 0;
+        } else if !shown {
+            shown = true;
+            renderer.draw(&visible);
+            wait_ms = 0;
         }
 
+        if wait_ms > 0 {
+            // This waits for the X server, so it comes after the frame and not before it.
+            renderer.update_ime_rect(&visible);
+        }
         let mut redraw = false;
         let mut outgoing = Vec::new();
-        for event in renderer.poll_wait(app_cursor, visible.keyboard_flags != 0, !on_alt, wait_ms) {
+        let wait = (wait_ms > 0).then_some((&*frame_pipe, wait_ms));
+        for event in renderer.poll_wait(app_cursor, visible.keyboard_flags != 0, !on_alt, wait) {
             if matches!(
                 event,
                 Event::Resize | Event::Input(_) | Event::Paste | Event::ScrollPage(_)

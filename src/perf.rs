@@ -65,6 +65,78 @@ fn png_rgb(w: usize, h: usize, rgb: &[u8]) -> Vec<u8> {
     enc.write_header().unwrap().write_image_data(rgb).unwrap();
     out
 }
+/// Like a photo: smooth areas with fine noise, which neither compresses well nor repeats.
+fn photo(w: usize, h: usize, channels: usize, seed: usize) -> Vec<u8> {
+    let mut x = 0x9e37_79b9u32.wrapping_add(seed as u32);
+    let mut out = gradient(w, h, channels, seed);
+    for (i, v) in out.iter_mut().enumerate() {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        if i % channels < 3 {
+            *v = v.wrapping_add((x >> 29) as u8);
+        }
+    }
+    out
+}
+fn png_photo(w: usize, h: usize, seed: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_filter(png::Filter::Adaptive);
+    let data = photo(w, h, 3, seed);
+    enc.write_header().unwrap().write_image_data(&data).unwrap();
+    out
+}
+fn zlib(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
+    z.write_all(data).unwrap();
+    z.finish().unwrap()
+}
+/// Dithered picture with 64 colors and single sixels instead of runs, as img2sixel writes it.
+fn sixel_photo(w: usize, h: usize, seed: usize) -> Vec<u8> {
+    let mut s = format!("\x1b[H\x1bP0;1;0q\"1;1;{w};{h}").into_bytes();
+    for i in 0..64 {
+        s.extend(format!("#{i};2;{};{};{}", i * 100 / 63, (i * 37) % 101, 100 - i).bytes());
+    }
+    let mut noise = 0x9e37_79b9u32.wrapping_add(seed as u32);
+    let mut masks = vec![[0u8; 64]; w];
+    for band in 0..h / 6 {
+        masks.fill([0; 64]);
+        for (x, column) in masks.iter_mut().enumerate() {
+            for bit in 0..6 {
+                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let c = (x * 40 / w + band / 12 + seed + (noise >> 29) as usize) % 64;
+                column[c] |= 1 << bit;
+            }
+        }
+        for c in 0..64 {
+            if masks.iter().all(|m| m[c] == 0) {
+                continue;
+            }
+            s.extend(format!("#{c}").bytes());
+            let mut x = 0;
+            while x < w {
+                let n = masks[x..]
+                    .iter()
+                    .take_while(|m| m[c] == masks[x][c])
+                    .count();
+                let ch = 63 + masks[x][c];
+                if n > 3 {
+                    s.extend(format!("!{n}").bytes());
+                    s.push(ch);
+                } else {
+                    s.extend(std::iter::repeat_n(ch, n));
+                }
+                x += n;
+            }
+            s.push(b'$');
+        }
+        s.push(b'-');
+    }
+    s.extend(b"\x1b\\");
+    s
+}
+
 fn sixel(w: usize, h: usize, seed: usize) -> Vec<u8> {
     let mut s = format!("\x1b[H\x1bP0;1;0q\"1;1;{w};{h}");
     for i in 0..64 {
@@ -142,6 +214,14 @@ fn perf_suite() {
         (
             "vt_mixed_4mib",
             "error: 型が一致しません --> src/main.rs:42 「期待値」 café naïve\r\n",
+        ),
+        (
+            "vt_tui_4mib",
+            "\x1b[12;5H\x1b[K\x1b[1mname\x1b[22m value\x1b[40G│\x1b[7;60H\x1b[36m42%\x1b[39m\x1b[3X",
+        ),
+        (
+            "vt_placeholder_4mib",
+            "\x1b[38;5;9m\u{10eeee}\u{305}\u{305}\u{10eeee}\u{305}\u{30d}\u{10eeee}\u{305}\u{30e}\u{10eeee}\u{30d}\u{310}\r\n",
         ),
         ("vt_box_4mib", "├──────┼──────┼──────┼──────┼──────┤\r\n"),
     ] {
@@ -248,6 +328,46 @@ fn perf_suite() {
             })
             .collect();
         b.frames(name, &mut term(), &frames, count);
+    }
+    let (w, h) = (1920, 1080);
+    let sixels: Vec<_> = (0..2).map(|i| sixel_photo(w, h, i)).collect();
+    b.frames("sixel_photo_1080p", &mut term(), &sixels, 20);
+    let home = |keys: &str, data: &[u8]| {
+        let mut s = b"\x1b[H".to_vec();
+        s.extend(kitty_chunks(&format!("a=T,C=1,i=1,p=1,{keys}"), data));
+        s
+    };
+    let png: Vec<_> = (0..2).map(|i| png_photo(w, h, i)).collect();
+    for (name, keys) in [
+        ("kitty_png_1080p", "q=2,f=100"),
+        ("kitty_png_1080p_ack", "f=100"),
+    ] {
+        let frames: Vec<_> = png.iter().map(|p| home(keys, p)).collect();
+        b.frames(name, &mut term(), &frames, 16);
+    }
+    for (name, ch, keys) in [
+        ("kitty_zlib_rgb_1080p", 3, "q=2,o=z,f=24,s=1920,v=1080"),
+        ("kitty_zlib_rgba_1080p", 4, "q=2,o=z,f=32,s=1920,v=1080"),
+    ] {
+        let frames: Vec<_> = (0..2)
+            .map(|i| home(keys, &zlib(&photo(w, h, ch, i))))
+            .collect();
+        b.frames(name, &mut term(), &frames, 16);
+    }
+    // Files stay, unlike shared memory, so that they can be sent again.
+    for (name, ch, keys) in [
+        ("kitty_file_rgb_1080p", 3, "q=2,t=f,f=24,s=1920,v=1080"),
+        ("kitty_file_rgba_1080p", 4, "q=2,t=f,f=32,s=1920,v=1080"),
+    ] {
+        let path = |i| std::env::temp_dir().join(format!("kt-perf-{}-{i}", std::process::id()));
+        let frames: Vec<_> = (0..2)
+            .map(|i| {
+                std::fs::write(path(i), photo(w, h, ch, i)).unwrap();
+                home(keys, path(i).to_str().unwrap().as_bytes())
+            })
+            .collect();
+        b.frames(name, &mut term(), &frames, 40);
+        (0..2).for_each(|i| std::fs::remove_file(path(i)).unwrap());
     }
     drop(b);
     large();

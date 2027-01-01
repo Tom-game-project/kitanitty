@@ -297,12 +297,10 @@ fn rgb_expansion_blocks_and_tails() {
 pub fn all_opaque(rgba: &[u8]) -> bool {
     // Checked per block, so an image with early transparency exits quickly.
     rgba.chunks(4096).all(|block| {
-        block
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .fold(255, |acc, px| acc & px[3])
-            == 255
+        let pixels = block.as_chunks::<4>().0.iter();
+        // Whole pixels are much faster to combine than every fourth byte.
+        let all = pixels.fold(u32::MAX, |all, px| all & u32::from_ne_bytes(*px));
+        all.to_ne_bytes()[3] == 255
     })
 }
 
@@ -526,8 +524,10 @@ impl crate::grid::Grid {
                 let rows = p.y.max(0)..(p.y + (p.h as i32 + ch - 1) / ch).min(self.rows as i32);
                 let cols = p.x.max(0)..(p.x + (p.w as i32 + cw - 1) / cw).min(self.cols as i32);
                 rows.into_iter().any(|y| {
-                    (cols.start..cols.end)
-                        .any(|x| !self.cells[y as usize][x as usize].text.trim().is_empty())
+                    (cols.start..cols.end).any(|x| {
+                        let cell = &self.cells[y as usize][x as usize];
+                        !cell.is_blank() && !cell.text().trim().is_empty()
+                    })
                 })
             });
         let area = |p: &Placement| {

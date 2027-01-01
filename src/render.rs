@@ -1,4 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::cell::*;
+use crate::fonts::{Fonts, is_icon};
 use crate::grid::Grid;
 use crate::quads::*;
 use std::{
@@ -107,96 +109,9 @@ unsafe extern "C" {
     fn glPixelStorei(parameter: u32, value: c_int);
     fn glDeleteTextures(n: c_int, textures: *const u32);
 }
-#[repr(C)]
-struct FtGeneric {
-    data: *mut c_void,
-    finalizer: *mut c_void,
-}
-#[repr(C)]
-struct FtBBox {
-    x_min: isize,
-    y_min: isize,
-    x_max: isize,
-    y_max: isize,
-}
-#[repr(C)]
-struct FtFace {
-    num_faces: isize,
-    face_index: isize,
-    face_flags: isize,
-    style_flags: isize,
-    num_glyphs: isize,
-    family_name: *mut c_char,
-    style_name: *mut c_char,
-    num_fixed_sizes: c_int,
-    available_sizes: *mut c_void,
-    num_charmaps: c_int,
-    charmaps: *mut c_void,
-    generic: FtGeneric,
-    bbox: FtBBox,
-    units_per_em: u16,
-    ascender: i16,
-    descender: i16,
-    height: i16,
-    max_advance_width: i16,
-    max_advance_height: i16,
-    underline_position: i16,
-    underline_thickness: i16,
-    glyph: *mut FtSlot,
-}
-#[repr(C)]
-struct FtBitmap {
-    rows: u32,
-    width: u32,
-    pitch: c_int,
-    buffer: *const u8,
-    num_grays: u16,
-    pixel_mode: u8,
-    palette_mode: u8,
-    palette: *mut c_void,
-}
-#[repr(C)]
-struct FtSlot {
-    library: *mut c_void,
-    face: *mut FtFace,
-    next: *mut FtSlot,
-    glyph_index: u32,
-    generic: FtGeneric,
-    metrics: [isize; 8],
-    linear_hori_advance: isize,
-    linear_vert_advance: isize,
-    advance: [isize; 2],
-    format: u32,
-    bitmap: FtBitmap,
-    bitmap_left: c_int,
-    bitmap_top: c_int,
-}
-#[link(name = "freetype")]
-unsafe extern "C" {
-    fn FT_Init_FreeType(library: *mut *mut c_void) -> c_int;
-    fn FT_Done_FreeType(library: *mut c_void) -> c_int;
-    fn FT_New_Face(
-        library: *mut c_void,
-        path: *const c_char,
-        index: isize,
-        face: *mut *mut FtFace,
-    ) -> c_int;
-    fn FT_Done_Face(face: *mut FtFace) -> c_int;
-    fn FT_Set_Pixel_Sizes(face: *mut FtFace, width: u32, height: u32) -> c_int;
-    fn FT_Get_Char_Index(face: *mut FtFace, code: usize) -> u32;
-    fn FT_Load_Char(face: *mut FtFace, code: usize, flags: c_int) -> c_int;
-}
+/// Glyphs by character, in blocks of 256 that exist once one of them is used.
+type GlyphTable = [Option<Box<[Glyph; 256]>>];
 
-#[derive(Clone, Copy)]
-struct Glyph {
-    // Atlas position in texels.
-    u0: i16,
-    v0: i16,
-    w: f32,
-    h: f32,
-    left: f32,
-    top: f32,
-}
 /// Text geometry of a frame, row after row.
 #[derive(Default)]
 struct Geometry {
@@ -501,12 +416,11 @@ pub struct Renderer {
     scale_y: f32,
     baseline: f32,
     wake_event: u32,
+    waiter: Option<crate::wait::Waiter>,
     last_ime_rect: (i32, i32, i32, i32),
     window: *mut c_void,
     context: *mut c_void,
-    library: *mut c_void,
-    face: *mut FtFace,
-    fallbacks: Vec<*mut FtFace>,
+    fonts: Fonts,
     images: HashMap<u64, Texture>,
     batch: ImageBatch,
     // Rows drawn last, and their vertices. Both are reused until a row's stamp changes.
@@ -527,9 +441,9 @@ pub struct Renderer {
     glyph_loads: usize,
     atlas_full: bool,
     texture: u32,
-    glyphs: HashMap<char, Option<Glyph>>,
-    ascii_glyphs: [Option<Glyph>; 128],
-    ascii_loaded: [bool; 128],
+    glyphs: Box<GlyphTable>,
+    /// Icons that may use two cells.
+    wide_icons: HashMap<char, Glyph>,
     atlas_x: i32,
     atlas_y: i32,
     atlas_row_h: i32,
@@ -539,30 +453,30 @@ pub struct Renderer {
     pub cell_h: i32,
 }
 // Left, right, up and down arms extend exactly to the cell boundaries.
-fn lines(text: &str) -> Option<u8> {
-    Some(match text {
-        "─" => 3,
-        "╭" => 10,
-        "╮" => 9,
-        "╰" => 6,
-        "╯" => 5,
-        "█" => 16,
-        "▀" => 17,
-        "▄" => 18,
-        "▌" => 19,
-        "▐" => 20,
-        "\u{e0b0}" => 21,
-        "\u{e0b2}" => 22,
-        "│" => 12,
-        "┌" => 10,
-        "┐" => 9,
-        "└" => 6,
-        "┘" => 5,
-        "├" => 14,
-        "┤" => 13,
-        "┬" => 11,
-        "┴" => 7,
-        "┼" => 15,
+fn lines(ch: char) -> Option<u8> {
+    Some(match ch {
+        '─' => 3,
+        '╭' => 10,
+        '╮' => 9,
+        '╰' => 6,
+        '╯' => 5,
+        '█' => 16,
+        '▀' => 17,
+        '▄' => 18,
+        '▌' => 19,
+        '▐' => 20,
+        '\u{e0b0}' => 21,
+        '\u{e0b2}' => 22,
+        '│' => 12,
+        '┌' => 10,
+        '┐' => 9,
+        '└' => 6,
+        '┘' => 5,
+        '├' => 14,
+        '┤' => 13,
+        '┬' => 11,
+        '┴' => 7,
+        '┼' => 15,
         _ => return None,
     })
 }
@@ -571,14 +485,28 @@ impl Renderer {
     pub fn new() -> Result<Self, String> {
         Self::from_config(&crate::config::Config::default())
     }
+    #[cfg(test)]
     pub fn from_config(config: &crate::config::Config) -> Result<Self, String> {
+        Self::with_fonts(config, Fonts::new(config)?)
+    }
+    /// Columns, rows and cell size that a window of the configured size most likely gets.
+    pub fn expected_size(config: &crate::config::Config, fonts: &mut Fonts) -> [usize; 4] {
+        fonts.set_size(config.font_size);
+        let (w, h) = (fonts.metrics.cell_w, fonts.metrics.cell_h);
+        let cells = |size: i32, cell: i32| ((size - 2 * config.padding) / cell).max(1);
+        let (width, height) = Self::window_size(config);
+        [cells(width, w), cells(height, h), w, h].map(|n| n as usize)
+    }
+    fn window_size(config: &crate::config::Config) -> (i32, i32) {
+        (config.width.max(160), config.height.max(100))
+    }
+    pub fn with_fonts(config: &crate::config::Config, fonts: Fonts) -> Result<Self, String> {
         // SAFETY: SDL, OpenGL, and FreeType calls are made on this thread with valid handles.
         unsafe {
             if SDL_Init(0x20) != 0 {
                 return Err(error());
             }
-            let req_w = config.width.max(160);
-            let req_h = config.height.max(100);
+            let (req_w, req_h) = Self::window_size(config);
             let window = SDL_CreateWindow(
                 c"kitanitty".as_ptr(),
                 100,
@@ -609,59 +537,6 @@ impl Renderer {
             let scale_x = (draw_w as f32 / win_w.max(1) as f32).max(1.0);
             let scale_y = (draw_h as f32 / win_h.max(1) as f32).max(1.0);
 
-            let mut library = ptr::null_mut();
-            if FT_Init_FreeType(&mut library) != 0 {
-                return Err("FreeType initialization failed".into());
-            }
-            let path = config.font.clone().unwrap_or_else(|| {
-                if cfg!(target_os = "macos") {
-                    "/System/Library/Fonts/Menlo.ttc".into()
-                } else {
-                    [
-                        "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
-                        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
-                        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-                    ]
-                    .into_iter()
-                    .find(|path| std::path::Path::new(path).is_file())
-                    .unwrap_or("/usr/share/fonts/noto/NotoSansMono-Regular.ttf")
-                    .into()
-                }
-            });
-            let path = CString::new(path).map_err(|e| e.to_string())?;
-            let mut face = ptr::null_mut();
-            if FT_New_Face(library, path.as_ptr(), 0, &mut face) != 0 {
-                return Err(format!("cannot load font: {}", path.to_string_lossy()));
-            }
-            let mut fallbacks = Vec::new();
-            let builtin_paths: &[&str] = if cfg!(target_os = "macos") {
-                &[
-                    "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
-                    "/System/Library/Fonts/Apple Symbols.ttf",
-                ]
-            } else {
-                &[
-                    "/usr/share/fonts/OTF/ipag.ttf",
-                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-                    "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
-                    "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
-                ]
-            };
-            for file in config
-                .font_fallbacks
-                .iter()
-                .map(String::as_str)
-                .chain(builtin_paths.iter().copied())
-            {
-                let Ok(name) = CString::new(file) else {
-                    continue;
-                };
-                let mut fallback = ptr::null_mut();
-                if FT_New_Face(library, name.as_ptr(), 0, &mut fallback) == 0 {
-                    fallbacks.push(fallback);
-                }
-            }
             let mut texture = 0;
             glGenTextures(1, &mut texture);
             glBindTexture(0x0de1, texture);
@@ -689,8 +564,7 @@ impl Renderer {
                 suppress_text: false,
                 window,
                 context,
-                library,
-                face,
+                fonts,
                 selection: Default::default(),
                 palette: config.palette,
                 font_size: config.font_size,
@@ -703,8 +577,9 @@ impl Renderer {
                 scale_y,
                 baseline: config.font_size as f32 * scale_y,
                 wake_event,
+                // SAFETY: the window was just created, and the renderer owns both.
+                waiter: crate::wait::Waiter::new(window),
                 last_ime_rect: (0, 0, 0, 0),
-                fallbacks,
                 images: HashMap::new(),
                 batch: ImageBatch::default(),
                 rows: Vec::new(),
@@ -721,9 +596,8 @@ impl Renderer {
                 glyph_loads: 0,
                 atlas_full: false,
                 texture,
-                glyphs: HashMap::new(),
-                ascii_glyphs: [None; 128],
-                ascii_loaded: [false; 128],
+                glyphs: vec![None; 0x1100].into(),
+                wide_icons: HashMap::new(),
                 atlas_x: 0,
                 atlas_y: 0,
                 atlas_row_h: 0,
@@ -740,46 +614,12 @@ impl Renderer {
         let pixel_size = (self.font_size as f32 * self.scale_y)
             .round()
             .clamp(6.0, 256.0) as u32;
-        // SAFETY: face and fallback faces are owned by this Renderer on the main thread.
-        unsafe {
-            FT_Set_Pixel_Sizes(self.face, 0, pixel_size);
-            self.fallbacks.retain(|&fb| {
-                if FT_Set_Pixel_Sizes(fb, 0, pixel_size) == 0 {
-                    true
-                } else {
-                    FT_Done_Face(fb);
-                    false
-                }
-            });
-            let mut cell_w = ((pixel_size as f32 * 0.625).round() as i32).max(1);
-            if FT_Load_Char(self.face, '0' as usize, 0) == 0 {
-                let adv = ((*(*self.face).glyph).advance[0] + 32) >> 6;
-                if adv > 0 {
-                    cell_w = adv as i32;
-                }
-            }
-            let upem = (*self.face).units_per_em;
-            let (cell_h, baseline) = if upem > 0 {
-                let scale = pixel_size as f32 / f32::from(upem);
-                let asc = (f32::from((*self.face).ascender) * scale).ceil();
-                let desc = (f32::from(-(*self.face).descender) * scale).ceil().max(0.0);
-                let h_raw = (f32::from((*self.face).height) * scale)
-                    .ceil()
-                    .max(asc + desc);
-                let cell_h = (h_raw as i32).max(pixel_size as i32).max(1);
-                let pad_top = ((cell_h as f32 - (asc + desc)) * 0.5).max(0.0);
-                (cell_h, (asc + pad_top).round())
-            } else {
-                (
-                    ((pixel_size as f32 * 1.25).round() as i32).max(1),
-                    pixel_size as f32,
-                )
-            };
-            self.cell_w = cell_w;
-            self.cell_h = cell_h;
-            self.baseline = baseline;
-            self.padding = (self.padding_logical as f32 * self.scale_x).round() as i32;
-        }
+        self.fonts.set_size(pixel_size);
+        let metrics = self.fonts.metrics;
+        self.cell_w = metrics.cell_w;
+        self.cell_h = metrics.cell_h;
+        self.baseline = metrics.baseline;
+        self.padding = (self.padding_logical as f32 * self.scale_x).round() as i32;
         self.reset_glyphs();
     }
     fn reset_glyphs(&mut self) {
@@ -787,9 +627,8 @@ impl Renderer {
         self.bleed = 1;
         self.rows.clear();
         self.atlas_full = false;
-        self.glyphs.clear();
-        self.ascii_glyphs = [None; 128];
-        self.ascii_loaded = [false; 128];
+        self.glyphs.fill(None);
+        self.wide_icons.clear();
         self.atlas_x = 0;
         self.atlas_y = 0;
         self.atlas_row_h = 0;
@@ -834,8 +673,13 @@ impl Renderer {
             ((py - self.padding) / self.cell_h).clamp(0, rows.saturating_sub(1) as i32) as usize;
         (row, col)
     }
+    /// The event that ends `poll_wait`, or `u32::MAX` if writing to the pipe does.
     pub fn wake_event(&self) -> u32 {
-        self.wake_event
+        if self.waiter.is_some() {
+            u32::MAX
+        } else {
+            self.wake_event
+        }
     }
     pub fn set_title(&self, title: &str) {
         let text = if title.is_empty() { "kitanitty" } else { title };
@@ -1015,20 +859,34 @@ impl Renderer {
     }
     #[cfg(test)]
     pub fn poll(&mut self, app: bool, extended: bool) -> Vec<Event> {
-        self.poll_wait(app, extended, false, 0)
+        self.poll_wait(app, extended, false, None)
     }
     pub fn poll_wait(
         &mut self,
         app: bool,
         extended: bool,
         allow_scroll_keys: bool,
-        wait_ms: i32,
+        wait: Option<(&crate::io::WakePipe, i32)>,
     ) -> Vec<Event> {
         let mut out = Vec::new();
         let mut raw = [0u64; 8];
         // SAFETY: SDL_WaitEventTimeout / SDL_PollEvent write at most 56 bytes into 64 aligned bytes.
         unsafe {
-            if wait_ms > 0 && SDL_WaitEventTimeout(raw.as_mut_ptr().cast(), wait_ms) != 0 {
+            let some = if let Some((pipe, wait_ms)) = wait {
+                if let Some(waiter) = &mut self.waiter {
+                    // SDL may have queued events of its own since the last call.
+                    let queued = SDL_PollEvent(raw.as_mut_ptr().cast()) != 0;
+                    if !queued && waiter.wait(pipe, wait_ms) == crate::wait::Woken::Terminal {
+                        return out;
+                    }
+                    queued
+                } else {
+                    SDL_WaitEventTimeout(raw.as_mut_ptr().cast(), wait_ms) != 0
+                }
+            } else {
+                false
+            };
+            if some {
                 let bytes = std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), 64);
                 self.handle_sdl_event(bytes, app, extended, allow_scroll_keys, &mut out);
             }
@@ -1039,53 +897,51 @@ impl Renderer {
         }
         out
     }
-    #[inline]
-    fn glyph(&mut self, ch: char) -> Option<Glyph> {
+    #[inline(always)]
+    fn glyph(&mut self, ch: char) -> Glyph {
         let code = ch as usize;
-        if code < 128 {
-            if self.ascii_loaded[code] {
-                return self.ascii_glyphs[code];
-            }
-            let g = self.load_glyph(ch);
-            self.ascii_loaded[code] = true;
-            self.ascii_glyphs[code] = g;
-            return g;
+        if let Some(block) = &self.glyphs[code >> 8]
+            && block[code & 255].known()
+        {
+            return block[code & 255];
         }
-        if let Some(g) = self.glyphs.get(&ch) {
-            return *g;
-        }
-        // Remember blank glyphs as well: loading U+3000 for every cell and frame is slow.
-        let g = self.load_glyph(ch);
-        self.glyphs.insert(ch, g);
-        g
+        self.new_glyph(ch)
     }
-    fn load_glyph(&mut self, ch: char) -> Option<Glyph> {
+    #[cold]
+    fn new_glyph(&mut self, ch: char) -> Glyph {
+        let glyph = self.load_glyph(ch, 1);
+        let block =
+            self.glyphs[ch as usize >> 8].get_or_insert_with(|| [Glyph::default(); 256].into());
+        block[ch as usize & 255] = glyph;
+        glyph
+    }
+    /// An icon in front of a blank cell is shown at its full size.
+    fn icon(&mut self, ch: char, row: &crate::grid::Row, x: usize) -> Glyph {
+        if !row.get(x + 1).is_some_and(Cell::is_blank) {
+            return self.glyph(ch);
+        }
+        if let Some(glyph) = self.wide_icons.get(&ch) {
+            return *glyph;
+        }
+        let glyph = self.load_glyph(ch, 2);
+        self.wide_icons.insert(ch, glyph);
+        glyph
+    }
+    /// Blank glyphs are remembered as well: loading U+3000 for every cell and frame is slow.
+    fn load_glyph(&mut self, ch: char, cells: i32) -> Glyph {
         #[cfg(test)]
         {
             self.glyph_loads += 1;
         }
-        // SAFETY: face is valid, and FreeType owns bitmap data until the next glyph load.
+        let Some(raster) = self.fonts.raster(ch, cells) else {
+            return Glyph::BLANK;
+        };
+        let (w, h) = (raster.w, raster.h);
+        if w >= ATLAS_SIZE || h >= ATLAS_SIZE {
+            return Glyph::BLANK;
+        }
+        // SAFETY: this thread owns the current GL context, and the pixels match the size.
         unsafe {
-            let face = std::iter::once(self.face)
-                .chain(self.fallbacks.iter().copied())
-                .find(|&face| FT_Get_Char_Index(face, ch as usize) != 0)
-                .unwrap_or(self.face);
-            if FT_Load_Char(face, ch as usize, 4 | 8) != 0 {
-                return None;
-            }
-            let slot = &*(*face).glyph;
-            let bitmap = &slot.bitmap;
-            let w = bitmap.width as i32;
-            let h = bitmap.rows as i32;
-            if w == 0
-                || h == 0
-                || bitmap.pixel_mode != 2
-                || bitmap.pitch.unsigned_abs() < bitmap.width
-                || w >= ATLAS_SIZE
-                || h >= ATLAS_SIZE
-            {
-                return None;
-            }
             if self.atlas_x + w + 1 >= ATLAS_SIZE {
                 self.atlas_x = 0;
                 self.atlas_y += self.atlas_row_h + 1;
@@ -1093,16 +949,7 @@ impl Renderer {
             }
             if self.atlas_y + h + 1 >= ATLAS_SIZE {
                 self.atlas_full = true;
-                return None;
-            }
-            let mut pixels = vec![0u8; (w * h) as usize];
-            for row in 0..h {
-                let src = bitmap.buffer.offset((row * bitmap.pitch) as isize);
-                ptr::copy_nonoverlapping(
-                    src,
-                    pixels.as_mut_ptr().add((row * w) as usize),
-                    w as usize,
-                );
+                return Glyph::BLANK;
             }
             glBindTexture(0x0de1, self.texture);
             glPixelStorei(0x0cf5, 1);
@@ -1115,23 +962,17 @@ impl Renderer {
                 h,
                 0x1906,
                 0x1401,
-                pixels.as_ptr().cast(),
+                raster.pixels.as_ptr().cast(),
             );
             glPixelStorei(0x0cf5, 4);
-            let glyph = Glyph {
-                u0: self.atlas_x as i16,
-                v0: self.atlas_y as i16,
-                w: w as f32,
-                h: h as f32,
-                left: slot.bitmap_left as f32,
-                top: slot.bitmap_top as f32,
-            };
-            let top = self.baseline - glyph.top;
-            let over = (-top).max(top + glyph.h - self.cell_h as f32);
+            let uv = (self.atlas_x, self.atlas_y);
+            let glyph = Glyph::new(raster.left, -raster.top, (w, h), uv);
+            let top = self.baseline - raster.top as f32;
+            let over = (-top).max(top + h as f32 - self.cell_h as f32);
             self.bleed = self.bleed.max((over / self.cell_h as f32).ceil() as usize);
             self.atlas_x += w + 1;
             self.atlas_row_h = self.atlas_row_h.max(h);
-            Some(glyph)
+            glyph
         }
     }
     fn prepare_images(&mut self, grid: &Grid) {
@@ -1491,128 +1332,150 @@ impl Renderer {
             self.rebuilt_rows += 1;
         }
         let pad = self.padding as f32;
-        let cw = self.cell_w as f32;
-        let ch = self.cell_h as f32;
-        let baseline = self.baseline;
+        let (cw, ch) = (self.cell_w as f32, self.cell_h as f32);
+        // Pen positions in the unit of quads.
+        let unit = |v: f32| (v * SUBPIXEL) as i32;
+        let (pen_x, pen_w, pen_y) = (unit(pad), unit(cw), unit(py + self.baseline));
         let palette = self.palette;
-        let mut bg_run: Option<(f32, f32, [u8; 3])> = None;
-        for (x, cell) in row.iter().enumerate() {
-            let px = pad + x as f32 * cw;
-            if cell.style.inverse || cell.style.bg != crate::grid::Color::Default {
-                let (r, g, b) = palette.style_colors(cell.style).1;
-                let rgb = [r, g, b];
-                match &mut bg_run {
-                    Some((_, end_x, color)) if *color == rgb => *end_x = px + cw,
-                    Some((start_x, end_x, color)) => {
-                        push_solid(&mut out.bg, *start_x, py, *end_x - *start_x, ch, *color);
-                        bg_run = Some((px, px + cw, rgb));
-                    }
-                    None => bg_run = Some((px, px + cw, rgb)),
-                }
-            } else if let Some((start_x, end_x, color)) = bg_run.take() {
-                push_solid(&mut out.bg, start_x, py, end_x - start_x, ch, color);
+        let mut style = Style::default();
+        let rgb = |(r, g, b): (u8, u8, u8)| [r, g, b];
+        let colors = |style: Style| {
+            let (fg, bg) = palette.style_colors(style);
+            let filled = style.has(INVERSE) || style.bg != Color::DEFAULT;
+            (rgb(fg), filled.then_some(rgb(bg)))
+        };
+        let mut fg = colors(style).0;
+        let mut ink = pack_rgb(fg);
+        let mut decorated = false;
+        // First column and color of the current background.
+        let mut run: Option<(usize, [u8; 3])> = None;
+        let cells = row.used();
+        out.glyphs.reserve(cells.len());
+        let fill = |out: &mut Geometry, run: Option<(usize, [u8; 3])>, end: usize| {
+            if let Some((start, rgb)) = run {
+                let (x, w) = (pad + start as f32 * cw, (end - start) as f32 * cw);
+                push_solid(&mut out.bg, x, py, w, ch, rgb);
             }
-
-            let bytes = cell.text.as_bytes();
-            let is_placeholder = bytes.starts_with(crate::kitty::PLACEHOLDER_BYTES);
-            if is_placeholder {
+        };
+        for (x, cell) in cells.iter().enumerate() {
+            if !cell.has_style(style) {
+                style = cell.style();
+                let bg;
+                (fg, bg) = colors(style);
+                ink = pack_rgb(fg);
+                decorated = style.has(UNDERLINE | STRIKE | ITALIC | BOLD);
+                if run.map(|(_, rgb)| rgb) != bg {
+                    fill(out, run, x);
+                    run = bg.map(|rgb| (x, rgb));
+                }
+            }
+            let pen = pen_x + x as i32 * pen_w;
+            if !decorated && let Some(c) = cell.ascii_char() {
+                let glyph = self.glyph(c.into());
+                if glyph.visible() {
+                    push(&mut out.glyphs, glyph.at(pen, pen_y, false, ink));
+                }
                 continue;
             }
-
-            let has_deco = cell.style.underline || cell.style.strike;
-            if cell.width == 0 && !has_deco {
+            let single = cell.single();
+            if single == Some(crate::kitty::PLACEHOLDER) {
                 continue;
             }
-
-            let (fg_r, fg_g, fg_b) = palette.style_colors(cell.style).0;
-            let fg = [fg_r, fg_g, fg_b];
-
-            if has_deco {
-                if cell.style.underline {
-                    let (ur, ug, ub) =
-                        if cell.style.hidden || cell.style.ul == crate::grid::Color::Default {
-                            (fg_r, fg_g, fg_b)
-                        } else {
-                            palette.resolve(cell.style.ul, true)
-                        };
-                    push_solid(&mut out.deco, px, py + ch - 3., cw, 1., [ur, ug, ub]);
+            if style.has(UNDERLINE | STRIKE) {
+                if single.is_none() && cell.first() == Some(crate::kitty::PLACEHOLDER) {
+                    continue;
                 }
-                if cell.style.strike {
+                let px = pad + x as f32 * cw;
+                if style.has(UNDERLINE) {
+                    let color = if style.has(HIDDEN) || style.ul == Color::DEFAULT {
+                        fg
+                    } else {
+                        rgb(palette.resolve(style.ul, true))
+                    };
+                    push_solid(&mut out.deco, px, py + ch - 3., cw, 1., color);
+                }
+                if style.has(STRIKE) {
                     push_solid(&mut out.deco, px, py + ch / 2., cw, 1., fg);
                 }
             }
-
-            if cell.width == 0 || bytes.is_empty() || bytes == b" " {
+            if cell.is_blank() {
                 continue;
             }
-
-            if bytes.len() == 1 && bytes[0] < 128 {
-                let b = bytes[0] as usize;
-                let g = if self.ascii_loaded[b] {
-                    self.ascii_glyphs[b]
-                } else {
-                    self.glyph(bytes[0] as char)
-                };
-                if let Some(glyph) = g {
-                    let gx = px + glyph.left;
-                    let gy = py + baseline - glyph.top;
-                    push_glyph(&mut out.glyphs, gx, gy, glyph, cell.style.italic, fg);
-                    if cell.style.bold {
-                        push_glyph(&mut out.glyphs, gx + 1.0, gy, glyph, cell.style.italic, fg);
+            let mut draw = |glyph: Glyph, plain: bool| {
+                if !glyph.visible() {
+                    return;
+                }
+                let italic = style.has(ITALIC) && !plain;
+                push(&mut out.glyphs, glyph.at(pen, pen_y, italic, ink));
+                if style.has(BOLD) && !plain {
+                    let pen = pen + SUBPIXEL as i32;
+                    push(&mut out.glyphs, glyph.at(pen, pen_y, italic, ink));
+                }
+            };
+            let Some(c) = single else {
+                let text = cell.text();
+                if !text.starts_with(crate::kitty::PLACEHOLDER) {
+                    for c in text.chars() {
+                        let icon = is_icon(c);
+                        draw(
+                            if icon {
+                                self.icon(c, row, x)
+                            } else {
+                                self.glyph(c)
+                            },
+                            icon,
+                        );
                     }
                 }
                 continue;
-            }
-
-            if let Some(mask) = lines(cell.text.as_str()) {
-                // Align one-pixel pane separators to pixel edges even for odd cell sizes.
-                let cx = px + (cw / 2.).floor();
-                let cy = py + (ch / 2.).floor();
-                match mask {
-                    16 => push_solid(&mut out.deco, px, py, cw, ch, fg),
-                    17 => push_solid(&mut out.deco, px, py, cw, cy - py, fg),
-                    18 => push_solid(&mut out.deco, px, cy, cw, py + ch - cy, fg),
-                    19 => push_solid(&mut out.deco, px, py, cx - px, ch, fg),
-                    20 => push_solid(&mut out.deco, cx, py, px + cw - cx, ch, fg),
-                    21 | 22 => {
-                        let kind = if mask == 21 {
-                            TRIANGLE_RIGHT
-                        } else {
-                            TRIANGLE_LEFT
-                        };
-                        push(&mut out.deco, Quad::shape(px, py, cw, ch, fg, kind));
-                    }
-                    _ => {
-                        if mask & 1 != 0 {
-                            push_solid(&mut out.deco, px, cy, cx - px + 1., 1., fg);
-                        }
-                        if mask & 2 != 0 {
-                            push_solid(&mut out.deco, cx, cy, px + cw - cx, 1., fg);
-                        }
-                        if mask & 4 != 0 {
-                            push_solid(&mut out.deco, cx, py, 1., cy - py + 1., fg);
-                        }
-                        if mask & 8 != 0 {
-                            push_solid(&mut out.deco, cx, cy, 1., py + ch - cy, fg);
-                        }
-                    }
-                }
+            };
+            if c < '\u{23fb}' {
+                draw(self.glyph(c), false);
                 continue;
             }
-
-            for ch_val in cell.text.chars() {
-                if let Some(glyph) = self.glyph(ch_val) {
-                    let gx = px + glyph.left;
-                    let gy = py + baseline - glyph.top;
-                    push_glyph(&mut out.glyphs, gx, gy, glyph, cell.style.italic, fg);
-                    if cell.style.bold {
-                        push_glyph(&mut out.glyphs, gx + 1.0, gy, glyph, cell.style.italic, fg);
-                    }
-                }
+            if let Some(mask) = lines(c) {
+                let px = pad + x as f32 * cw;
+                self.build_lines(mask, px, py, fg, &mut out.deco);
+                continue;
             }
+            let icon = is_icon(c);
+            let glyph = if icon {
+                self.icon(c, row, x)
+            } else {
+                self.glyph(c)
+            };
+            draw(glyph, icon);
         }
-        if let Some((start_x, end_x, color)) = bg_run {
-            push_solid(&mut out.bg, start_x, py, end_x - start_x, ch, color);
+        fill(out, run, cells.len());
+    }
+    /// Box drawing characters and Powerline triangles, which have to touch their neighbors.
+    fn build_lines(&self, mask: u8, px: f32, py: f32, fg: [u8; 3], out: &mut Vec<Quad>) {
+        let (cw, ch) = (self.cell_w as f32, self.cell_h as f32);
+        // Align one-pixel pane separators to pixel edges even for odd cell sizes.
+        let cx = px + (cw / 2.).floor();
+        let cy = py + (ch / 2.).floor();
+        match mask {
+            16 => push_solid(out, px, py, cw, ch, fg),
+            17 => push_solid(out, px, py, cw, cy - py, fg),
+            18 => push_solid(out, px, cy, cw, py + ch - cy, fg),
+            19 => push_solid(out, px, py, cx - px, ch, fg),
+            20 => push_solid(out, cx, py, px + cw - cx, ch, fg),
+            21 => push(out, Quad::shape(px, py, cw, ch, fg, TRIANGLE_RIGHT)),
+            22 => push(out, Quad::shape(px, py, cw, ch, fg, TRIANGLE_LEFT)),
+            _ => {
+                if mask & 1 != 0 {
+                    push_solid(out, px, cy, cx - px + 1., 1., fg);
+                }
+                if mask & 2 != 0 {
+                    push_solid(out, cx, cy, px + cw - cx, 1., fg);
+                }
+                if mask & 4 != 0 {
+                    push_solid(out, cx, py, 1., cy - py + 1., fg);
+                }
+                if mask & 8 != 0 {
+                    push_solid(out, cx, cy, 1., py + ch - cy, fg);
+                }
+            }
         }
     }
     fn prepare_text(&mut self, grid: &Grid) {
@@ -1776,14 +1639,6 @@ impl Renderer {
 fn push_solid(quads: &mut Vec<Quad>, x: f32, y: f32, w: f32, h: f32, rgb: [u8; 3]) {
     push(quads, Quad::solid(x, y, w, h, rgb));
 }
-#[inline(always)]
-fn push_glyph(quads: &mut Vec<Quad>, x: f32, y: f32, g: Glyph, italic: bool, rgb: [u8; 3]) {
-    let slant = if italic { Quad::slant(g.h) } else { 0 };
-    push(
-        quads,
-        Quad::glyph(x, y, (g.w, g.h), (g.u0, g.v0), slant, rgb),
-    );
-}
 unsafe fn quad(x: f32, y: f32, w: f32, h: f32) {
     unsafe {
         glVertex2f(x, y);
@@ -1806,11 +1661,6 @@ impl Drop for Renderer {
                 glDeleteTextures(1, &t.name)
             }
             glDeleteTextures(1, &self.texture);
-            for &face in &self.fallbacks {
-                FT_Done_Face(face);
-            }
-            FT_Done_Face(self.face);
-            FT_Done_FreeType(self.library);
             self.instancer = None;
             SDL_GL_DeleteContext(self.context);
             SDL_DestroyWindow(self.window);
@@ -1902,7 +1752,7 @@ fn tuiland_smoke() {
             term.grid
                 .cells
                 .iter()
-                .map(|row| row.iter().map(|c| c.text.as_str()).collect::<String>())
+                .map(|row| row.iter().map(|c| c.text().to_string()).collect::<String>())
                 .collect::<Vec<_>>()
         );
         term.grid.images.clear();
@@ -1953,7 +1803,7 @@ fn editor_smoke() {
             }
             let line = term.grid.cells[0]
                 .iter()
-                .map(|c| c.text.as_str())
+                .map(|c| c.text().to_string())
                 .collect::<String>();
             if !split && line.matches("KITA-EDITOR").count() == 2 {
                 renderer.draw(&term.grid);

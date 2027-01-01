@@ -2,6 +2,7 @@
 use crate::{
     grid::Grid,
     pty::Pty,
+    pump::{BUFFER, Next, Pump},
     terminal::{Terminal, Update},
 };
 use std::{
@@ -10,6 +11,13 @@ use std::{
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
+
+/// Shortest time between frames of ordinary output, for a little of it and for a flood. Output
+/// after a pause is shown as soon as no more of it is waiting, so this never delays the echo of a
+/// key.
+const FRAME: Duration = Duration::from_millis(1);
+const FLOOD_FRAME: Duration = Duration::from_millis(6);
+const FLOOD: usize = 1 << 15;
 
 /// Unsent answers to terminal queries are dropped beyond this. It takes a program that asks
 /// without ever reading, and blocking on it would stop both sides for good.
@@ -44,7 +52,10 @@ impl WakePipe {
             let _ = libc::write(self.write_fd, [1u8].as_ptr().cast(), 1);
         }
     }
-    fn drain(&self) {
+    pub fn read_fd(&self) -> RawFd {
+        self.read_fd
+    }
+    pub fn drain(&self) {
         let mut buf = [0u8; 64];
         // SAFETY: buf is writable and read_fd is nonblocking.
         while unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
@@ -173,7 +184,8 @@ pub fn run(
         }
     }
     let _close = Close(mailbox, &wake);
-    let mut buf = [0u8; 65536];
+    let mut buf = vec![0u8; BUFFER];
+    let mut pump = Pump::new(pty.master);
     let mut replies = Vec::with_capacity(128);
     let mut outgoing = Outgoing::default();
     // SAFETY: the fd is owned by `pty`.
@@ -182,6 +194,8 @@ pub fn run(
     }
     let mut pending = false;
     let mut last_frame = Instant::now();
+    let mut unshown = 0;
+    let mut pending_since: Option<Instant> = None;
     let mut removed_at: Option<Instant> = None;
     loop {
         while let Ok(msg) = control.try_recv() {
@@ -204,20 +218,34 @@ pub fn run(
             }
         }
         outgoing.flush(pty);
-        // SAFETY: buf is writable and master is a valid PTY descriptor.
-        let n = unsafe { libc::read(pty.master, buf.as_mut_ptr().cast(), buf.len()) };
-        if n == 0 {
-            break;
-        }
-        if n < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::WouldBlock
-                && error.kind() != std::io::ErrorKind::Interrupted
-            {
+        let mut ahead = None;
+        let n = if pump.active() {
+            match pump.next() {
+                Next::Data(data) => ahead.insert(data).len() as isize,
+                Next::Wait => -1,
+                Next::Stopped => continue,
+            }
+        } else {
+            // SAFETY: buf is writable and master is a valid PTY descriptor.
+            let n = unsafe { libc::read(pty.master, buf.as_mut_ptr().cast(), buf.len()) };
+            if n == 0 {
                 break;
             }
-        }
-        let mut bytes = &buf[..n.max(0) as usize];
+            if n < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::WouldBlock
+                    && error.kind() != std::io::ErrorKind::Interrupted
+                {
+                    break;
+                }
+            } else {
+                pump.count(n as usize, Instant::now());
+            }
+            n
+        };
+        let mut bytes = &ahead.as_deref().unwrap_or(&buf)[..n.max(0) as usize];
+        unshown += bytes.len();
+        let interval = if unshown > FLOOD { FLOOD_FRAME } else { FRAME };
         loop {
             let mut frame_end = false;
             if !bytes.is_empty() {
@@ -241,25 +269,35 @@ pub fn run(
             }
             let now = Instant::now();
             pending |= terminal.grid.removal_due(now) == Some(Duration::ZERO);
+            let since = pending.then(|| *pending_since.get_or_insert(now));
             let deferred = removed_at.is_some_and(|t| t.elapsed() < hold(&terminal));
             // Publish before parsing another synchronized frame. Coalesce
-            // bursts of ordinary output while always flushing on idle.
+            // bursts of ordinary output: nobody sees more frames than the display shows, and a
+            // program may write one picture in several pieces.
             if pending
                 && !deferred
                 && (!terminal.synchronized || terminal.expire_sync(Instant::now()).is_none())
-                && (n <= 0 || frame_end || last_frame.elapsed() >= Duration::from_millis(2))
+                && (frame_end
+                    || (n <= 0 && last_frame.elapsed() >= interval)
+                    || since.is_some_and(|t| now.duration_since(t) >= interval))
             {
                 removed_at = None;
                 terminal.grid.settle_removed(now);
                 publish(&mut terminal, mailbox, &wake);
                 pending = false;
+                pending_since = None;
                 last_frame = Instant::now();
+                unshown = 0;
             }
             if bytes.is_empty() {
                 break;
             }
         }
-        if n > 0 {
+        if let Some(data) = ahead {
+            pump.recycle(data);
+        }
+        // The pump waits by itself, only briefly.
+        if n > 0 || pump.active() {
             continue;
         }
         // Block indefinitely when completely idle; wake immediately on PTY
@@ -269,11 +307,11 @@ pub fn run(
         } else if let Some(t) = removed_at.filter(|_| pending) {
             Some(hold(&terminal).saturating_sub(t.elapsed()))
         } else if pending {
-            Some(Duration::ZERO)
+            Some(interval.saturating_sub(last_frame.elapsed()))
         } else {
             terminal.grid.removal_due(Instant::now())
         };
-        let timeout = timeout.map_or(-1, |t| t.as_millis() as i32 + 1);
+        let timeout = timeout.map_or(-1, |t| t.as_micros().div_ceil(1000) as i32);
         let mut fds = [
             libc::pollfd {
                 fd: pty.master,
@@ -363,7 +401,10 @@ mod tests {
         })
     }
     fn first_row(f: &Frame) -> String {
-        f.grid.cells[0].iter().map(|c| c.text.as_str()).collect()
+        f.grid.cells[0]
+            .iter()
+            .map(|c| c.text().to_string())
+            .collect()
     }
 
     /// The child floods queries without reading. The terminal used to block on its answers.

@@ -71,6 +71,7 @@ dependencies = [
  "libc",
  "memchr",
  "png",
+ "simd-adler32",
  "unicode-width",
 ]
 

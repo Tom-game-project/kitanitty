@@ -1,6 +1,7 @@
 use crate::{
+    cell::*,
     config::{Osc52Mode, Palette},
-    grid::{Color, Grid, Style},
+    grid::Grid,
 };
 use arrayvec::ArrayVec;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -171,73 +172,16 @@ impl Terminal {
         let mut update = Update::Unchanged;
         let mut rest = bytes;
         while !rest.is_empty() {
-            // Fast path for Ground state: bulk-write ASCII runs and inline CR/LF/CSI SGR.
             if matches!(self.state, State::Ground)
                 && self.utf8.is_empty()
                 && !self.insert
                 && !self.line_sets[self.active_set]
             {
-                let b0 = rest[0];
-                if (0x20..=0x7e).contains(&b0) {
-                    let mut n = 1;
-                    // SWAR scan: check 8 bytes at a time for printable ASCII (0x20..=0x7e).
-                    while n + 8 <= rest.len() {
-                        let word = u64::from_ne_bytes(rest[n..n + 8].try_into().unwrap());
-                        let low = word.wrapping_sub(0x2020_2020_2020_2020);
-                        let high = word.wrapping_add(0x0101_0101_0101_0101);
-                        if ((word | low | high) & 0x8080_8080_8080_8080) != 0 {
-                            break;
-                        }
-                        n += 8;
-                    }
-                    while n < rest.len() && (0x20..=0x7e).contains(&rest[n]) {
-                        n += 1;
-                    }
-                    self.grid.put_ascii(&rest[..n], self.style);
-                    self.last = Some(rest[n - 1] as char);
+                let left = rest.len();
+                rest = self.ground(rest);
+                if rest.len() < left {
                     update = Update::Pending;
-                    rest = &rest[n..];
-                    // Handle immediate CRLF or LF without re-entering byte().
-                    if rest.starts_with(b"\r\n") {
-                        self.grid.cursor_x = 0;
-                        self.grid.linefeed();
-                        rest = &rest[2..];
-                    } else if rest.first() == Some(&b'\n') {
-                        self.grid.linefeed();
-                        rest = &rest[1..];
-                    }
                     continue;
-                }
-                // Bulk path for everything that is not ASCII. A truncated or invalid
-                // sequence is left to byte().
-                if b0 >= 0x80 {
-                    let n = rest.iter().position(|b| *b < 0x80).unwrap_or(rest.len());
-                    let text = match std::str::from_utf8(&rest[..n]) {
-                        Ok(text) => text,
-                        Err(e) => std::str::from_utf8(&rest[..e.valid_up_to()]).unwrap_or(""),
-                    };
-                    if let Some(last) = text.chars().next_back() {
-                        self.grid.put_str(text, self.style);
-                        self.last = Some(last);
-                        update = Update::Pending;
-                        rest = &rest[text.len()..];
-                        continue;
-                    }
-                }
-                // Fast path for plain CSI SGR (`ESC [ <digits/;> m`) in Ground state.
-                if b0 == 0x1b && rest.len() >= 3 && rest[1] == b'[' {
-                    let mut j = 2;
-                    let limit = rest.len().min(2 + 64);
-                    while j < limit && (rest[j].is_ascii_digit() || rest[j] == b';') {
-                        j += 1;
-                    }
-                    if j < limit && rest[j] == b'm' {
-                        self.sgr_fast(&rest[2..j]);
-                        self.grid.erase_bg = self.style.bg;
-                        update = Update::Pending;
-                        rest = &rest[j + 1..];
-                        continue;
-                    }
                 }
                 // A complete Kitty command inside this read needs no copy into `payload`.
                 if rest.starts_with(b"\x1b_")
@@ -304,6 +248,88 @@ impl Terminal {
             }
         }
         (bytes.len() - rest.len(), update)
+    }
+    /// Text, simple control characters and the usual CSI sequences, as long as they are complete.
+    /// Returns the rest, which starts with something that `byte` has to look at.
+    #[inline]
+    fn ground<'a>(&mut self, mut rest: &'a [u8]) -> &'a [u8] {
+        while let Some(&first) = rest.first() {
+            let used = match first {
+                0x20..=0x7e => {
+                    let n = printable(rest);
+                    self.grid.put_ascii(&rest[..n], self.style);
+                    self.last = Some(rest[n - 1] as char);
+                    n
+                }
+                b'\r' => {
+                    self.grid.cursor_x = 0;
+                    self.grid.wrap_pending = false;
+                    1
+                }
+                b'\n' => {
+                    self.grid.linefeed();
+                    1
+                }
+                0x1b => self.whole_csi(rest),
+                0x80.. => {
+                    let (used, last) = self.grid.put_utf8(rest, self.style);
+                    self.last = last.or(self.last);
+                    used
+                }
+                _ => 0,
+            };
+            if used == 0 {
+                break;
+            }
+            rest = &rest[used..];
+        }
+        rest
+    }
+    /// Run the CSI sequence that `bytes` start with, if it is one of those that only take numbers
+    /// and only touch the grid and style. Returns its length, or 0.
+    #[inline]
+    fn whole_csi(&mut self, bytes: &[u8]) -> usize {
+        let mut values = [0usize; 32];
+        let (mut n, mut value) = (0, 0usize);
+        for (i, &b) in bytes.iter().enumerate().skip(1) {
+            match b {
+                b'[' if i == 1 => {}
+                _ if i == 1 => return 0,
+                b'0'..=b'9' => value = (value * 10 + usize::from(b - b'0')).min(1 << 20),
+                b';'
+                | b'@'..=b'H'
+                | b'J'..=b'M'
+                | b'P'
+                | b'S'
+                | b'T'
+                | b'X'
+                | b'`'
+                | b'd'
+                | b'f'
+                | b'm'
+                | b'r' => {
+                    if n == values.len() {
+                        return 0;
+                    }
+                    // Like any other number that does not fit.
+                    values[n] = if value > 0xffff { 0 } else { value };
+                    n += 1;
+                    value = 0;
+                    if b == b';' {
+                        continue;
+                    }
+                    if b == b'm' {
+                        self.sgr(&values[..n]);
+                        self.grid.erase_bg = self.style.bg;
+                    } else {
+                        self.run_csi(b, false, &values[..n], &mut Vec::new());
+                    }
+                    return i + 1;
+                }
+                _ => return 0,
+            }
+        }
+        0
     }
     fn print(&mut self, ch: char) {
         if self.insert {
@@ -537,7 +563,7 @@ impl Terminal {
                 let Some(index) = key.strip_prefix("4;").and_then(|n| n.parse().ok()) else {
                     return;
                 };
-                self.palette.resolve(Color::Indexed(index), true)
+                self.palette.resolve(Color::indexed(index), true)
             }
         };
         let (r, g, b) = color;
@@ -667,23 +693,6 @@ impl Terminal {
         {
             return;
         }
-        if matches!(
-            code,
-            b'A'..=b'H'
-                | b'J'
-                | b'K'
-                | b'd'
-                | b'f'
-                | b'r'
-                | b'u'
-                | b'X'
-                | b'P'
-                | b'@'
-                | b'L'
-                | b'M'
-        ) {
-            self.grid.wrap_pending = false;
-        }
         let mut values = ArrayVec::<usize, 32>::new();
         let parse = |part: &[u8]| {
             std::str::from_utf8(part)
@@ -728,6 +737,26 @@ impl Terminal {
                     let _ = values.try_push(parse(sub));
                 }
             }
+        }
+        self.run_csi(code, private, &values, replies);
+    }
+    fn run_csi(&mut self, code: u8, private: bool, values: &[usize], replies: &mut Vec<u8>) {
+        if matches!(
+            code,
+            b'A'..=b'H'
+                | b'J'
+                | b'K'
+                | b'd'
+                | b'f'
+                | b'r'
+                | b'u'
+                | b'X'
+                | b'P'
+                | b'@'
+                | b'L'
+                | b'M'
+        ) {
+            self.grid.wrap_pending = false;
         }
         let n = |i: usize, default: usize| {
             values
@@ -781,10 +810,8 @@ impl Terminal {
             b'X' => {
                 let x = self.grid.cursor_x;
                 let count = n(0, 1).min(self.grid.cols - x);
-                self.grid.cells[self.grid.cursor_y][x..x + count]
-                    .fill(crate::grid::Cell::blank(self.style.bg));
-                self.grid.touch(self.grid.cursor_y);
-                self.grid.has_text |= self.style.bg != Color::Default;
+                self.grid.erase_chars(x..x + count, self.style.bg);
+                self.grid.has_text |= self.style.bg != Color::DEFAULT;
             }
             b'L' => self.grid.insert_lines(n(0, 1)),
             b'M' => self.grid.delete_lines(n(0, 1)),
@@ -803,7 +830,7 @@ impl Terminal {
                 }
             }
             b'm' => {
-                self.sgr(&values);
+                self.sgr(values);
                 self.grid.erase_bg = self.style.bg
             }
             b's' => self.saved_cursor = self.cursor(),
@@ -837,7 +864,7 @@ impl Terminal {
             b'c' => replies.extend_from_slice(b"\x1b[?1;2;4c"),
             b'h' | b'l' if private => {
                 let enabled = code == b'h';
-                for value in values {
+                for &value in values {
                     self.mode(value, enabled);
                 }
             }
@@ -887,124 +914,43 @@ impl Terminal {
             _ => {}
         }
     }
-    #[inline]
-    fn sgr_fast(&mut self, raw: &[u8]) {
-        if raw.is_empty() || raw == b"0" {
-            self.style = Style::default();
-            return;
-        }
-        let mut i = 0;
-        let next_num = |raw: &[u8], i: &mut usize| -> Option<usize> {
-            if *i > raw.len() {
-                return None;
-            }
-            let mut n = 0usize;
-            while *i < raw.len() {
-                let b = raw[*i];
-                *i += 1;
-                if b == b';' {
-                    return Some(n);
-                }
-                n = n.saturating_mul(10).saturating_add((b - b'0') as usize);
-            }
-            *i = raw.len() + 1;
-            Some(n)
-        };
-        while let Some(v) = next_num(raw, &mut i) {
-            match v {
-                0 => self.style = Style::default(),
-                1 => self.style.bold = true,
-                2 => self.style.dim = true,
-                3 => self.style.italic = true,
-                4 => self.style.underline = true,
-                7 => self.style.inverse = true,
-                8 => self.style.hidden = true,
-                9 => self.style.strike = true,
-                22 => {
-                    self.style.bold = false;
-                    self.style.dim = false;
-                }
-                23 => self.style.italic = false,
-                24 => self.style.underline = false,
-                27 => self.style.inverse = false,
-                28 => self.style.hidden = false,
-                29 => self.style.strike = false,
-                30..=37 => self.style.fg = Color::Indexed((v - 30) as u8),
-                40..=47 => self.style.bg = Color::Indexed((v - 40) as u8),
-                90..=97 => self.style.fg = Color::Indexed((v - 90 + 8) as u8),
-                100..=107 => self.style.bg = Color::Indexed((v - 100 + 8) as u8),
-                39 => self.style.fg = Color::Default,
-                49 => self.style.bg = Color::Default,
-                59 => self.style.ul = Color::Default,
-                38 | 48 | 58 => {
-                    let color = match next_num(raw, &mut i) {
-                        Some(5) => next_num(raw, &mut i).map(|n| Color::Indexed(n.min(255) as u8)),
-                        Some(2) => {
-                            if let (Some(r), Some(g), Some(b)) = (
-                                next_num(raw, &mut i),
-                                next_num(raw, &mut i),
-                                next_num(raw, &mut i),
-                            ) {
-                                Some(Color::Rgb(
-                                    r.min(255) as u8,
-                                    g.min(255) as u8,
-                                    b.min(255) as u8,
-                                ))
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    };
-                    if let Some(c) = color {
-                        match v {
-                            38 => self.style.fg = c,
-                            48 => self.style.bg = c,
-                            _ => self.style.ul = c,
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
     fn sgr(&mut self, values: &[usize]) {
         let mut i = 0;
         while i < values.len() {
             match values[i] {
                 0 => self.style = Style::default(),
-                1 => self.style.bold = true,
-                2 => self.style.dim = true,
-                3 => self.style.italic = true,
-                8 => self.style.hidden = true,
-                9 => self.style.strike = true,
-                23 => self.style.italic = false,
-                28 => self.style.hidden = false,
-                29 => self.style.strike = false,
-                4 => self.style.underline = true,
-                7 => self.style.inverse = true,
+                1 => self.style.set(BOLD, true),
+                2 => self.style.set(DIM, true),
+                3 => self.style.set(ITALIC, true),
+                8 => self.style.set(HIDDEN, true),
+                9 => self.style.set(STRIKE, true),
+                23 => self.style.set(ITALIC, false),
+                28 => self.style.set(HIDDEN, false),
+                29 => self.style.set(STRIKE, false),
+                4 => self.style.set(UNDERLINE, true),
+                7 => self.style.set(INVERSE, true),
                 22 => {
-                    self.style.bold = false;
-                    self.style.dim = false
+                    self.style.set(BOLD, false);
+                    self.style.set(DIM, false)
                 }
-                24 => self.style.underline = false,
-                27 => self.style.inverse = false,
-                30..=37 => self.style.fg = Color::Indexed((values[i] - 30) as u8),
-                40..=47 => self.style.bg = Color::Indexed((values[i] - 40) as u8),
-                90..=97 => self.style.fg = Color::Indexed((values[i] - 90 + 8) as u8),
-                100..=107 => self.style.bg = Color::Indexed((values[i] - 100 + 8) as u8),
-                39 => self.style.fg = Color::Default,
-                49 => self.style.bg = Color::Default,
-                59 => self.style.ul = Color::Default,
+                24 => self.style.set(UNDERLINE, false),
+                27 => self.style.set(INVERSE, false),
+                30..=37 => self.style.fg = Color::indexed((values[i] - 30) as u8),
+                40..=47 => self.style.bg = Color::indexed((values[i] - 40) as u8),
+                90..=97 => self.style.fg = Color::indexed((values[i] - 90 + 8) as u8),
+                100..=107 => self.style.bg = Color::indexed((values[i] - 100 + 8) as u8),
+                39 => self.style.fg = Color::DEFAULT,
+                49 => self.style.bg = Color::DEFAULT,
+                59 => self.style.ul = Color::DEFAULT,
                 38 | 48 | 58 => {
                     let target = values[i];
                     let color = match values.get(i + 1) {
                         Some(5) if i + 2 < values.len() => {
                             i += 2;
-                            Some(Color::Indexed(values[i].min(255) as u8))
+                            Some(Color::indexed(values[i].min(255) as u8))
                         }
                         Some(2) if i + 4 < values.len() => {
-                            let c = Color::Rgb(
+                            let c = Color::rgb(
                                 values[i + 2].min(255) as u8,
                                 values[i + 3].min(255) as u8,
                                 values[i + 4].min(255) as u8,
@@ -1012,7 +958,12 @@ impl Terminal {
                             i += 4;
                             Some(c)
                         }
-                        _ => None,
+                        // Cut short: there is nothing useful behind it.
+                        Some(2 | 5) | None => return,
+                        Some(_) => {
+                            i += 1;
+                            None
+                        }
                     };
                     if let Some(color) = color {
                         if target == 38 {
@@ -1031,6 +982,25 @@ impl Terminal {
     }
 }
 
+/// Length of the printable ASCII that `bytes` start with.
+#[inline(always)]
+fn printable(bytes: &[u8]) -> usize {
+    let mut n = 0;
+    for chunk in bytes.as_chunks::<16>().0 {
+        // The top bit is set below 0x20 (borrow), at 0x7f (carry) and from 0x80.
+        let mut bad = 0u8;
+        for b in chunk {
+            bad |= b.wrapping_sub(0x20) | b.wrapping_add(1) | b;
+        }
+        if bad & 0x80 != 0 {
+            break;
+        }
+        n += 16;
+    }
+    let rest = bytes[n..].iter().take(16);
+    n + rest.take_while(|b| (0x20..=0x7e).contains(*b)).count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1039,14 +1009,14 @@ mod tests {
         let mut t = Terminal::new(8, 2, 3);
         let mut r = vec![];
         t.feed(b"main\x1b[?1049halt\x1b[?1049l", &mut r);
-        assert!(t.grid.cells[0][0].text.as_str() == "m");
+        assert!(t.grid.cells[0][0].text().as_str() == "m");
     }
     #[test]
     fn truecolor_and_cursor_report() {
         let mut t = Terminal::new(8, 2, 0);
         let mut r = vec![];
         t.feed(b"\x1b[38;2;1;2;3mX\x1b[6n", &mut r);
-        assert_eq!(t.grid.cells[0][0].style.fg, Color::Rgb(1, 2, 3));
+        assert_eq!(t.grid.cells[0][0].style().fg, Color::rgb(1, 2, 3));
         assert!(!r.is_empty());
     }
     #[test]
@@ -1060,17 +1030,17 @@ mod tests {
         let mut t = Terminal::new(8, 2, 0);
         t.feed(&[0xe7, 0x95], &mut vec![]);
         t.feed(&[0x8c, 0xc0, b'X'], &mut vec![]);
-        assert_eq!(t.grid.cells[0][0].text.as_str(), "界");
-        assert_eq!(t.grid.cells[0][1].width, 0);
-        assert_eq!(t.grid.cells[0][2].text.as_str(), "�");
-        assert_eq!(t.grid.cells[0][3].text.as_str(), "X");
+        assert_eq!(t.grid.cells[0][0].text().as_str(), "界");
+        assert_eq!(t.grid.cells[0][1].width(), 0);
+        assert_eq!(t.grid.cells[0][2].text().as_str(), "�");
+        assert_eq!(t.grid.cells[0][3].text().as_str(), "X");
     }
     #[test]
     fn cursor_position_cancels_pending_wrap() {
         let mut t = Terminal::new(2, 2, 0);
         t.feed(b"ab\x1b[1;1HX", &mut vec![]);
-        assert_eq!(t.grid.cells[0][0].text.as_str(), "X");
-        assert_eq!(t.grid.cells[0][1].text.as_str(), "b");
+        assert_eq!(t.grid.cells[0][0].text().as_str(), "X");
+        assert_eq!(t.grid.cells[0][1].text().as_str(), "b");
     }
 }
 
@@ -1108,9 +1078,9 @@ mod tui_tests {
         assert!(g.cursor_visible && g.autowrap && !g.origin && g.cursor_shape == 0);
         assert_eq!((g.scroll_top, g.scroll_bottom, g.keyboard_flags), (0, 4, 0));
         assert_eq!((g.cell_w, g.cell_h, g.cursor_x, g.cursor_y), (9, 18, 1, 0));
-        assert_eq!(g.cells[0][0].text.as_str(), "q");
-        assert_eq!(g.cells[0][0].style, Style::default());
-        assert!(g.scrollback.iter().any(|r| r[0].text.as_str() == "o"));
+        assert_eq!(g.cells[0][0].text().as_str(), "q");
+        assert_eq!(g.cells[0][0].style(), Style::default());
+        assert!((0..g.scrollback.len()).any(|i| g.scrollback.text(i) == "old"));
     }
     /// Results must not depend on where reads split the stream.
     #[test]
@@ -1134,6 +1104,140 @@ mod tui_tests {
             assert_eq!(r, expected);
         }
     }
+    /// The fast paths for complete sequences have to agree with the byte-wise state machine.
+    #[test]
+    fn random_streams_do_not_depend_on_reads() {
+        let tokens = [
+            "a",
+            "hello world",
+            "The quick brown fox jumps over it",
+            "漢字かな",
+            "│─┼",
+            "é",
+            "\u{301}",
+            "\u{200d}",
+            "😀",
+            "\u{fe0f}",
+            "\u{3000}",
+            "\r\n",
+            "\n",
+            "\r",
+            "\x08",
+            "\t",
+            "\x0b",
+            "\x07",
+            "\x7f",
+            "\x1b[m",
+            "\x1b[0m",
+            "\x1b[1;31m",
+            "\x1b[38;2;1;2;3m",
+            "\x1b[48;5;200m",
+            "\x1b[38;2;1;2m",
+            "\x1b[38;5m",
+            "\x1b[38;7;1m",
+            "\x1b[99999;1m",
+            "\x1b[4:3;58:2::9:8:7m",
+            "\x1b[7;9;2;3;8m",
+            "\x1b[27;29;22;23;28m",
+            "\x1b[39;49m",
+            "\x1b[H",
+            "\x1b[3;5H",
+            "\x1b[;7H",
+            "\x1b[99;99H",
+            "\x1b[A",
+            "\x1b[2B",
+            "\x1b[3C",
+            "\x1b[4D",
+            "\x1b[E",
+            "\x1b[2F",
+            "\x1b[5G",
+            "\x1b[2d",
+            "\x1b[70000C",
+            "\x1b[J",
+            "\x1b[1J",
+            "\x1b[2J",
+            "\x1b[K",
+            "\x1b[1K",
+            "\x1b[2K",
+            "\x1b[3X",
+            "\x1b[2P",
+            "\x1b[2@",
+            "\x1b[L",
+            "\x1b[2M",
+            "\x1b[S",
+            "\x1b[2T",
+            "\x1b[2;4r",
+            "\x1b[r",
+            "\x1b[3b",
+            "\x1b[?7l",
+            "\x1b[?7h",
+            "\x1b[?6h",
+            "\x1b[?6l",
+            "\x1b[4h",
+            "\x1b[4l",
+            "\x1b[?1049h",
+            "\x1b[?1049l",
+            "\x1b7",
+            "\x1b8",
+            "\x1b[s",
+            "\x1b[u",
+            "\x1bM",
+            "\x1b(0",
+            "\x1b(B",
+            "\x1b[6n",
+            "\x1b[!p",
+            "\x1b[?2026h",
+            "\x1b[?2026l",
+            "\x1b[1:2m",
+            "\x1b[",
+            "\x1b",
+        ];
+        let invalid: [&[u8]; 6] = [
+            b"\xff",
+            b"\xe3\x81",
+            b"\xc0\x80",
+            b"\xed\xa0\x80",
+            b"\xf4\x90\x80\x80",
+            b"\x80",
+        ];
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut rand = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % n
+        };
+        for _ in 0..1500 {
+            let (cols, rows) = (1 + rand(40), 1 + rand(6));
+            let mut stream = Vec::new();
+            for _ in 0..rand(120) {
+                match rand(tokens.len() + invalid.len()).checked_sub(tokens.len()) {
+                    Some(i) => stream.extend_from_slice(invalid[i]),
+                    None => stream.extend_from_slice(tokens[rand(tokens.len())].as_bytes()),
+                }
+            }
+            let run = |step: usize| {
+                let mut t = Terminal::new(cols, rows, 10);
+                let mut replies = vec![];
+                stream.chunks(step).for_each(|c| t.feed(c, &mut replies));
+                let g = &t.grid;
+                let history = (0..g.scrollback.len()).map(|i| g.scrollback.text(i));
+                let cursor = (g.cursor_x, g.cursor_y, g.wrap_pending);
+                (
+                    history.collect::<Vec<_>>(),
+                    cursor,
+                    replies,
+                    t.style,
+                    t.grid.cells,
+                )
+            };
+            let whole = run(usize::MAX);
+            for step in [1, 7] {
+                let text = String::from_utf8_lossy(&stream);
+                assert!(run(step) == whole, "{cols}x{rows} step {step} {text:?}");
+            }
+        }
+    }
     #[test]
     fn status_bar_and_partial_scroll() {
         let mut t = Terminal::new(6, 4, 0);
@@ -1141,16 +1245,16 @@ mod tui_tests {
         let line = |y: usize| {
             t.grid.cells[y]
                 .iter()
-                .map(|c| c.text.as_str())
+                .map(|c| c.text().to_string())
                 .collect::<String>()
         };
         assert_eq!(line(0), "┌────┐");
         assert_eq!(line(3), "status");
         assert_eq!(
-            t.grid.cells[3][0].style.colors(),
+            t.grid.cells[3][0].style().colors(),
             ((16, 18, 23), (220, 220, 220))
         );
-        assert_eq!(t.grid.cells[2][0].style.bg, Color::Indexed(4));
+        assert_eq!(t.grid.cells[2][0].style().bg, Color::indexed(4));
     }
     #[test]
     fn probes_leave_cursor_and_attributes_intact() {
@@ -1167,9 +1271,9 @@ mod tui_tests {
         );
         assert_eq!(t.grid.cursor_shape, 6);
         let c = &t.grid.cells[1][2];
-        assert_eq!(c.text.as_str(), "X");
-        assert_eq!(c.style.fg, Color::Rgb(17, 18, 19));
-        assert!(c.style.underline && !c.style.italic);
+        assert_eq!(c.text().as_str(), "X");
+        assert_eq!(c.style().fg, Color::rgb(17, 18, 19));
+        assert!(c.style().has(UNDERLINE) && !c.style().has(ITALIC));
     }
     #[test]
     fn erase_and_no_wrap() {
@@ -1178,8 +1282,8 @@ mod tui_tests {
             b"\x1b[?7labcdE\x1b[2;1Hwxyz\x1b[2;2H\x1b[45m\x1b[1J",
             &mut vec![],
         );
-        assert_eq!(t.grid.cells[1][2].text.as_str(), "y");
-        assert_eq!(t.grid.cells[1][1].style.bg, Color::Indexed(5));
+        assert_eq!(t.grid.cells[1][2].text().as_str(), "y");
+        assert_eq!(t.grid.cells[1][1].style().bg, Color::indexed(5));
         assert_eq!(t.grid.scrollback.len(), 0);
     }
 }
@@ -1304,12 +1408,12 @@ fn sgr_underline_color_and_reset() {
         b"\x1b[58;5;7mA\x1b[58;2;1;2;3mB\x1b[58:5:9mC\x1b[58:2::10:20:30mD\x1b[58:2:0:40:50:60mE\x1b[58:2:70:80:90mF\x1b[59mG\x1b[58;5;4;0mH",
         &mut r,
     );
-    assert_eq!(t.grid.cells[0][0].style.ul, Color::Indexed(7));
-    assert_eq!(t.grid.cells[0][1].style.ul, Color::Rgb(1, 2, 3));
-    assert_eq!(t.grid.cells[0][2].style.ul, Color::Indexed(9));
-    assert_eq!(t.grid.cells[0][3].style.ul, Color::Rgb(10, 20, 30));
-    assert_eq!(t.grid.cells[0][4].style.ul, Color::Rgb(40, 50, 60));
-    assert_eq!(t.grid.cells[0][5].style.ul, Color::Rgb(70, 80, 90));
-    assert_eq!(t.grid.cells[0][6].style.ul, Color::Default);
-    assert_eq!(t.grid.cells[0][7].style.ul, Color::Default);
+    assert_eq!(t.grid.cells[0][0].style().ul, Color::indexed(7));
+    assert_eq!(t.grid.cells[0][1].style().ul, Color::rgb(1, 2, 3));
+    assert_eq!(t.grid.cells[0][2].style().ul, Color::indexed(9));
+    assert_eq!(t.grid.cells[0][3].style().ul, Color::rgb(10, 20, 30));
+    assert_eq!(t.grid.cells[0][4].style().ul, Color::rgb(40, 50, 60));
+    assert_eq!(t.grid.cells[0][5].style().ul, Color::rgb(70, 80, 90));
+    assert_eq!(t.grid.cells[0][6].style().ul, Color::DEFAULT);
+    assert_eq!(t.grid.cells[0][7].style().ul, Color::DEFAULT);
 }

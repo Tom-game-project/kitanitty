@@ -1,18 +1,18 @@
 use crate::{
     graphics::*,
     grid::{Color, Grid, Row},
-    transfer::{Transfer, decode_base64_pixels},
+    inflate,
+    payload::Payload,
+    transfer::{Transfer, expand_pixels},
+    unfilter,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     collections::{HashMap, VecDeque},
     io::{Cursor, Read, Write},
     sync::Arc,
 };
 
-#[cfg(test)]
 pub const PLACEHOLDER: char = '\u{10eeee}';
-pub const PLACEHOLDER_BYTES: &[u8] = &[0xf4, 0x8e, 0xbb, 0xae];
 pub const MAX_VIRTUAL: usize = 1024;
 
 // Kitty graphics protocol Unicode placeholder diacritics (rowcolumn-diacritics.txt).
@@ -59,14 +59,6 @@ fn diacritic_index(ch: char) -> Option<usize> {
     DIACRITICS.binary_search(&ch).ok()
 }
 
-fn color_id(color: Color) -> u32 {
-    match color {
-        Color::Default => 0,
-        Color::Indexed(n) => u32::from(n),
-        Color::Rgb(r, g, b) => (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b),
-    }
-}
-
 #[derive(Clone, Debug)]
 struct VirtualPlacement {
     image: Arc<Image>,
@@ -81,7 +73,8 @@ pub struct Kitty {
     stored: HashMap<u32, Arc<Image>>,
     virtuals: HashMap<(u32, u32), VirtualPlacement>,
     pending: Option<Command>,
-    encoded: Vec<u8>,
+    payload: Payload,
+    guess: usize,
 }
 #[derive(Debug, Default)]
 struct Command {
@@ -110,6 +103,23 @@ struct Command {
     offset: usize,
 }
 impl Command {
+    /// Large RGB is expanded while it arrives.
+    fn expands(&self) -> bool {
+        let direct = matches!(self.medium, 0 | b'd');
+        direct
+            && self
+                .raw_pixels()
+                .is_some_and(|(w, h, rgb)| rgb && w * h >= EXPAND_PIXELS && size(w, h).is_some())
+    }
+    /// Where to collect the data of this transfer. `guess` is the size of the last compressed one.
+    fn payload(&self, guess: usize) -> Payload {
+        match self.raw_pixels().and_then(|(w, h, _)| size(w, h)) {
+            _ if !matches!(self.medium, 0 | b'd') => Payload::bytes(0),
+            Some(len) if self.expands() => Payload::rgb(len),
+            Some(len) if self.format != 24 => Payload::rgba(len),
+            _ => Payload::bytes(if self.more { guess } else { 0 }),
+        }
+    }
     /// Uncompressed pixels: (width, height, is RGB).
     fn raw_pixels(&self) -> Option<(usize, usize, bool)> {
         (!self.compressed && matches!(self.format, 0 | 24 | 32)).then_some((
@@ -145,32 +155,12 @@ fn crop(image: &Image, c: &Command) -> Option<(usize, usize, [f32; 4])> {
     Some((cw, ch, [u0, v0, u1, v1]))
 }
 
-// Fast PNG IHDR peek for 8-bit RGB (color_type=2) or RGBA (color_type=6).
-fn png_fast_ihdr(raw: &[u8]) -> Option<(usize, usize, bool)> {
-    if raw.len() < 33 || &raw[0..8] != b"\x89PNG\r\n\x1a\n" || &raw[12..16] != b"IHDR" {
-        return None;
+/// RGBA pixels of an image with the given header, and whether all of them are opaque.
+fn decode_png_fast_rgba(raw: &[u8], w: usize, h: usize, rgb: bool) -> Option<(Vec<u8>, bool)> {
+    if let Some(result) = unfilter::decode(raw) {
+        return Some(result);
     }
-    let w = u32::from_be_bytes(raw[16..20].try_into().ok()?) as usize;
-    let h = u32::from_be_bytes(raw[20..24].try_into().ok()?) as usize;
-    let bit_depth = raw[24];
-    let color_type = raw[25];
-    if bit_depth != 8 || !matches!(color_type, 2 | 6) {
-        return None;
-    }
-    let _ = size(w, h)?;
-    Some((w, h, color_type == 2))
-}
-
-fn png_fast_ihdr_b64(encoded: &[u8]) -> Option<(usize, usize, bool)> {
-    if encoded.len() < 44 {
-        return None;
-    }
-    let mut hdr = [0u8; 36];
-    let n = STANDARD.decode_slice(&encoded[..44], &mut hdr).ok()?;
-    png_fast_ihdr(&hdr[..n])
-}
-
-fn decode_png_fast_rgba(raw: &[u8], w: usize, h: usize, rgb: bool) -> Option<Vec<u8>> {
+    // Also for files that are damaged in a way that the library accepts.
     let channels = if rgb { 3 } else { 4 };
     let expected = w * h * channels;
     let mut d = png::Decoder::new(Cursor::new(raw));
@@ -191,7 +181,8 @@ fn decode_png_fast_rgba(raw: &[u8], w: usize, h: usize, rgb: bool) -> Option<Vec
             return_buffer(out);
             return None;
         }
-        return Some(out);
+        let opaque = all_opaque(&out);
+        return Some((out, opaque));
     }
     let mut packed = take_buffer_dirty(expected);
     let ok = reader
@@ -199,7 +190,25 @@ fn decode_png_fast_rgba(raw: &[u8], w: usize, h: usize, rgb: bool) -> Option<Vec
         .is_ok_and(|info| info.buffer_size() == expected && info.color_type.samples() == 3);
     let rgba = ok.then(|| expand(&packed));
     return_buffer(packed);
-    rgba
+    Some((rgba?, true))
+}
+
+/// Decompress raw pixels to RGBA, and tell whether all of them are opaque.
+fn decode_zlib_pixels(raw: &[u8], w: usize, h: usize, rgb: bool) -> Option<(Vec<u8>, bool)> {
+    let expected = size(w, h)? / 4 * if rgb { 3 } else { 4 };
+    let mut out = take_buffer_dirty(expected);
+    let ok = inflate::zlib(raw, &mut out) || {
+        // Whatever is not plain zlib data. Exactly the expected length, then the end.
+        let mut z = flate2::read::ZlibDecoder::new(raw);
+        z.read_exact(&mut out).is_ok() && matches!(z.read(&mut [0u8]), Ok(0))
+    };
+    if ok && !rgb {
+        let opaque = all_opaque(&out);
+        return Some((out, opaque));
+    }
+    let pixels = ok.then(|| expand_pixels(&out, w, h)).flatten();
+    return_buffer(out);
+    Some((pixels?, true))
 }
 
 fn expand(rgb: &[u8]) -> Vec<u8> {
@@ -208,33 +217,11 @@ fn expand(rgb: &[u8]) -> Vec<u8> {
     rgba
 }
 
-fn decode_b64_to_buf(encoded: &[u8]) -> Option<Vec<u8>> {
-    let cap = encoded.len() / 4 * 3 + 4;
-    let mut raw = take_buffer_dirty(cap);
-    raw.clear();
-    if STANDARD.decode_vec(encoded, &mut raw).is_err() {
-        return_buffer(raw);
-        return None;
-    }
-    Some(raw)
-}
-
-fn decode_sync(c: &Command, encoded: &[u8]) -> Option<Arc<Image>> {
-    if let Some((w, h, rgb)) = c.raw_pixels()
-        && w * h >= EXPAND_PIXELS
-    {
-        let (px, opaque) = decode_base64_pixels(encoded, w, h, rgb)?;
-        return Image::new_rgba(w, h, px, opaque);
-    }
-    decode_bytes(c, decode_b64_to_buf(encoded)?)
-}
-
 /// From this size on, RGB is expanded here instead of on the window thread during upload.
 const EXPAND_PIXELS: usize = 16 << 10;
 
-fn load_transfer(c: &Command, encoded: &[u8]) -> Option<Arc<Image>> {
-    let name = STANDARD.decode(encoded).ok()?;
-    let source = Transfer::open(c.medium, &name, c.offset, c.size)?;
+fn load_transfer(c: &Command, name: &[u8]) -> Option<Arc<Image>> {
+    let source = Transfer::open(c.medium, name, c.offset, c.size)?;
     if let Some((w, h, rgb)) = c.raw_pixels() {
         let (px, opaque) = source.read_pixels(w, h, rgb)?;
         return Image::new_rgba(w, h, px, opaque);
@@ -243,6 +230,11 @@ fn load_transfer(c: &Command, encoded: &[u8]) -> Option<Arc<Image>> {
 }
 
 fn decode_bytes(c: &Command, mut raw: Vec<u8>) -> Option<Arc<Image>> {
+    if c.compressed && matches!(c.format, 0 | 24 | 32) && c.w * c.h >= EXPAND_PIXELS {
+        let (px, opaque) = decode_zlib_pixels(&raw, c.w, c.h, c.format == 24)?;
+        return_buffer(raw);
+        return Image::new_rgba(c.w, c.h, px, opaque);
+    }
     if c.compressed {
         let hint = match c.format {
             24 => c.w.saturating_mul(c.h).saturating_mul(3),
@@ -266,8 +258,15 @@ fn decode_bytes(c: &Command, mut raw: Vec<u8>) -> Option<Arc<Image>> {
     let (mut w, mut h) = (c.w, c.h);
     let channels = match c.format {
         100 => {
+            if let Some((w, h, _)) = unfilter::header(&raw)
+                && w * h >= EXPAND_PIXELS
+                && let Some((px, opaque)) = unfilter::decode(&raw)
+            {
+                return_buffer(raw);
+                return Image::new_rgba(w, h, px, opaque);
+            }
             let mut d = png::Decoder::new(Cursor::new(raw.as_slice()));
-            if png_fast_ihdr(&raw).is_some() {
+            if unfilter::header(&raw).is_some() {
                 d.set_transformations(png::Transformations::IDENTITY);
             } else {
                 d.set_transformations(png::Transformations::normalize_to_color8());
@@ -320,15 +319,6 @@ fn decode_bytes(c: &Command, mut raw: Vec<u8>) -> Option<Arc<Image>> {
     return_buffer(raw);
     Image::new(w, h, rgba)
 }
-/// The base64 payload as a buffer of its own, for a background job.
-fn take_payload(owned: Option<&mut Vec<u8>>, inline: &[u8]) -> Vec<u8> {
-    if let Some(buf) = owned {
-        return std::mem::take(buf);
-    }
-    let mut copy = take_buffer_dirty(inline.len());
-    copy.copy_from_slice(inline);
-    copy
-}
 impl Kitty {
     pub fn receiving(&self) -> bool {
         self.pending.is_some()
@@ -340,19 +330,13 @@ impl Kitty {
         let mut pieces = data.strip_prefix(b"G")?.splitn(2, |&b| b == b';');
         let header = std::str::from_utf8(pieces.next()?).ok()?;
         let body = pieces.next().unwrap_or_default();
-        let mut buf = std::mem::take(&mut self.encoded);
-        let was_pending = self.pending.is_some();
-        let mut c = self.pending.take().unwrap_or_default();
-        if !was_pending || header.contains("a=") {
-            c = Command::default();
-            buf.clear();
-        }
+        let mut payload = std::mem::take(&mut self.payload);
+        let started = self.pending.is_some() && !header.contains("a=");
+        let mut c = self.pending.take().filter(|_| started).unwrap_or_default();
+        let before = (c.w, c.h, c.format, c.compressed, c.medium);
         c.more = false;
         for part in header.split(',').filter(|s| !s.is_empty()) {
-            let Some((k, v)) = part.split_once('=') else {
-                return_buffer(buf);
-                return None;
-            };
+            let (k, v) = part.split_once('=')?;
             let n = || v.parse::<u32>().ok();
             match k {
                 "a" => c.action = *v.as_bytes().first()?,
@@ -380,38 +364,25 @@ impl Kitty {
                 _ => {}
             }
         }
-        if buf.len() + body.len() > LIMIT * 4 / 3 + 4 {
-            return_buffer(buf);
+        if !started {
+            payload = c.payload(self.guess);
+        } else if before != (c.w, c.h, c.format, c.compressed, c.medium) {
+            // The data was interpreted already.
+            return None;
+        }
+        payload.push(body, c.more);
+        if payload.len() > LIMIT + 2 {
             return None;
         }
         if c.more {
-            if buf.is_empty() && buf.capacity() < 128 << 10 {
-                // Pre-size from the buffer pool to avoid repeated reallocs on chunked frames.
-                let expected = c
-                    .raw_pixels()
-                    .and_then(|(w, h, rgb)| Some(size(w, h)? / 3 * if rgb { 3 } else { 4 } + 4));
-                let mut pooled = take_buffer_dirty(expected.unwrap_or(0).max(256 << 10));
-                pooled.clear();
-                buf = pooled;
-            }
-            buf.extend_from_slice(body);
             self.pending = Some(c);
-            self.encoded = buf;
+            self.payload = payload;
             return Some(());
         }
-        let ok = if buf.is_empty() {
-            self.apply(g, &c, None, body).is_some()
-        } else {
-            buf.extend_from_slice(body);
-            let res = self.apply(g, &c, Some(&mut buf), &[]).is_some();
-            if buf.capacity() <= 2 << 20 {
-                buf.clear();
-                self.encoded = buf;
-            } else {
-                return_buffer(buf);
-            }
-            res
-        };
+        if c.raw_pixels().is_none() {
+            self.guess = payload.len();
+        }
+        let ok = self.apply(g, &c, payload).is_some();
         if c.id != 0 && c.action != b'd' && (c.quiet == 0 || (!ok && c.quiet == 1)) {
             let _ = write!(
                 reply,
@@ -422,13 +393,7 @@ impl Kitty {
         }
         Some(())
     }
-    fn apply(
-        &mut self,
-        g: &mut Grid,
-        c: &Command,
-        owned: Option<&mut Vec<u8>>,
-        inline: &[u8],
-    ) -> Option<()> {
+    fn apply(&mut self, g: &mut Grid, c: &Command, payload: Payload) -> Option<()> {
         if c.action == b'd' {
             match c.delete {
                 0 | b'a' | b'A' => {
@@ -456,65 +421,37 @@ impl Kitty {
         let image = match c.action {
             b'p' => self.stored.get(&c.id)?.clone(),
             0 | b't' | b'T' | b'q' => {
-                let slice = owned.as_deref().map_or(inline, Vec::as_slice);
-                // Offload base64 + PNG/zlib + RGBA expansion for quiet frames across worker threads.
-                let background = c.quiet == 2 && c.action != b'q' && slice.len() >= 1024;
-                let png = if background && !c.compressed && c.format == 100 {
-                    png_fast_ihdr_b64(slice)
+                let (data, opaque) = payload.finish()?;
+                // Decompress quiet frames on another thread. Others need the result for the reply.
+                let background = c.quiet == 2 && c.action != b'q' && data.len() >= 768;
+                let header = if !c.compressed && c.format == 100 {
+                    unfilter::header(&data)
                 } else {
                     None
                 };
-                let sized = (c.w, c.h, c.format == 24);
                 let im = if !matches!(c.medium, 0 | b'd') {
-                    load_transfer(c, slice)?
-                } else if let Some((w, h, rgb)) = png {
-                    let b64 = take_payload(owned, inline);
+                    load_transfer(c, &data)?
+                } else if c.expands() || opaque {
+                    Image::new_rgba(c.w, c.h, data, opaque)?
+                } else if let Some((w, h, rgb)) = header.filter(|_| background) {
                     Image::new_async(w, h, false, rgb, move || {
-                        let raw = decode_b64_to_buf(&b64);
-                        return_buffer(b64);
-                        let raw = raw?;
-                        let res = decode_png_fast_rgba(&raw, w, h, rgb);
-                        return_buffer(raw);
-                        res.map(|px| {
-                            let opaque = rgb || all_opaque(&px);
-                            (px, opaque)
-                        })
+                        let pixels = decode_png_fast_rgba(&data, w, h, rgb);
+                        return_buffer(data);
+                        pixels
                     })?
-                } else if background && matches!(c.format, 0 | 24 | 32) && size(c.w, c.h).is_some()
+                } else if background
+                    && c.compressed
+                    && matches!(c.format, 0 | 24 | 32)
+                    && size(c.w, c.h).is_some()
                 {
-                    let (w, h, rgb) = sized;
-                    let compressed = c.compressed;
-                    let b64 = take_payload(owned, inline);
+                    let (w, h, rgb) = (c.w, c.h, c.format == 24);
                     Image::new_async(w, h, false, rgb, move || {
-                        if !compressed {
-                            let px = decode_base64_pixels(&b64, w, h, rgb);
-                            return_buffer(b64);
-                            return px;
-                        }
-                        let raw = decode_b64_to_buf(&b64);
-                        return_buffer(b64);
-                        let raw = raw?;
-                        let expected = w * h * if rgb { 3 } else { 4 };
-                        let mut out = take_buffer_dirty(expected);
-                        let mut z = flate2::read::ZlibDecoder::new(&raw[..]);
-                        // Exactly the expected length, followed by the end of the stream.
-                        let ok =
-                            z.read_exact(&mut out).is_ok() && matches!(z.read(&mut [0u8]), Ok(0));
-                        return_buffer(raw);
-                        if !ok {
-                            return_buffer(out);
-                            return None;
-                        }
-                        if !rgb {
-                            let opaque = all_opaque(&out);
-                            return Some((out, opaque));
-                        }
-                        let rgba = expand(&out);
-                        return_buffer(out);
-                        Some((rgba, true))
+                        let pixels = decode_zlib_pixels(&data, w, h, rgb);
+                        return_buffer(data);
+                        pixels
                     })?
                 } else {
-                    decode_sync(c, slice)?
+                    decode_bytes(c, data)?
                 };
                 if c.action == b'q' {
                     return Some(());
@@ -660,18 +597,16 @@ impl Kitty {
             row_runs.clear();
             let mut prev: Option<(u32, u32, usize, usize, u8)> = None;
             for (x, cell) in line.iter().enumerate() {
-                let bytes = cell.text.as_bytes();
-                if bytes.len() < 4
-                    || &bytes[..4] != PLACEHOLDER_BYTES
-                    || cell.style.fg == Color::Default
-                {
+                let single = cell.single();
+                let style = cell.style();
+                if single.is_some_and(|ch| ch != PLACEHOLDER) || style.fg == Color::DEFAULT {
                     prev = None;
                     continue;
                 }
-                let low_id = color_id(cell.style.fg);
-                let pid_raw = color_id(cell.style.ul);
+                let low_id = style.fg.number();
+                let pid_raw = style.ul.number();
                 // Fast path: bare placeholder inheriting row, col+1, msb from left neighbor.
-                if bytes.len() == 4
+                if single.is_some()
                     && let Some((pl, pp, pr, pc, pm)) = prev
                     && pl == low_id
                     && pp == pid_raw
@@ -707,7 +642,12 @@ impl Kitty {
                     }
                     continue;
                 }
-                let mut chars = cell.text[4..].chars();
+                let text = cell.text();
+                let mut chars = text.chars();
+                if chars.next() != Some(PLACEHOLDER) {
+                    prev = None;
+                    continue;
+                }
                 let mut diacs = [None; 3];
                 let mut valid = true;
                 for slot in &mut diacs {
@@ -824,6 +764,7 @@ impl Kitty {
 mod tests {
     use super::*;
     use crate::terminal::Terminal;
+    use base64::{Engine, engine::general_purpose::STANDARD};
 
     fn frame(keys: &str, raw: &[u8]) -> Vec<u8> {
         crate::render::perf::kitty_chunks(&format!("a=T,C=1,{keys}"), raw)
@@ -970,7 +911,6 @@ mod tests {
 
     #[test]
     fn png_tile_replacement_and_alternate_screen() {
-        use base64::{Engine, engine::general_purpose::STANDARD};
         let mut png = vec![];
         {
             let mut enc = png::Encoder::new(&mut png, 2, 1);

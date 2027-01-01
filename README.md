@@ -20,8 +20,9 @@ Configuration is optional and uses a flat Ghostty-style `key = value` format (`#
 
 ```ini
 # ~/.config/kitanitty/config
-font = /usr/share/fonts/noto/NotoSansMono-Regular.ttf
-font-fallback = /usr/share/fonts/OTF/ipag.ttf
+font = JetBrainsMono Nerd Font
+font-fallback = Noto Sans CJK JP
+# In logical pixels, 6 to 96.
 font-size = 16
 
 window-width = 960
@@ -40,11 +41,21 @@ palette = 0=#000000
 palette = 1=#cd3131
 ```
 
+### Fonts
+
+`font` and `font-fallback` take the family name of an installed font, optionally with a style (`JetBrainsMono Nerd Font:style=Medium`), or the path of a font file. `kitanitty --list-fonts` prints the installed monospace families. Try one without editing the configuration:
+
+```sh
+kitanitty --font "JetBrainsMono Nerd Font" --font-size 18
+```
+
+If the font is not installed, a message names the one used instead. Characters missing from `font` come from the `font-fallback` fonts in the given order, then from any other installed font. Icons are taken from an installed Nerd Font, so `Symbols Nerd Font` next to an ordinary font is enough. Icons shrink to one cell, or use up to two when a blank follows. Powerline separators fill their cell exactly. Ligatures and color emoji are not supported, and bold and italic are derived from the regular font.
+
 Supported CLI options:
 
 ```sh
-kitanitty [--config PATH] [-e COMMAND [ARGS...]] [-- COMMAND [ARGS...]]
-kitanitty --help | --version
+kitanitty [--config PATH] [--font NAME] [--font-size SIZE] [-e COMMAND [ARGS...]] [-- COMMAND [ARGS...]]
+kitanitty --list-fonts | --help | --version
 ```
 
 ## Architecture
@@ -52,28 +63,33 @@ kitanitty --help | --version
 - `src/config.rs`: zero-dependency `key = value` config parser, CLI flags, and color palette.
 - `src/pty.rs`: POSIX PTY creation, shell/command launch, resize, and SIGWINCH.
 - `src/io.rs`: the I/O thread. Sole reader and writer of the PTY, and publisher of the newest frame.
+- `src/wait.rs`: waits for the display server and for new frames at once.
+- `src/payload.rs`, `src/inflate.rs`, `src/unfilter.rs`: base64 while it arrives, parallel inflate, and PNG filters.
+- `src/pump.rs`: reads ahead on a second thread while output is heavy.
 - `src/damage.rs` tracks the row stamps and cursor of the four most recent frames for partial repaint.
 - `src/quads.rs`: instanced drawing of backgrounds, glyphs and decorations.
 - `src/graphics.rs`: worker pool, bounded buffer pool, images and placements.
 - `src/sixel.rs`, `src/kitty.rs`, `src/transfer.rs`: image decoders, and file/shared memory transfers.
 - `src/terminal.rs`: byte oriented VT/ANSI state machine (including OSC 0/2/4/10/11/12/52 and focus mode 1004). Terminal state is owned by the I/O thread.
-- `src/grid.rs`: fixed size visible cell rows, bounded `VecDeque` scrollback with anchored scrollback view, alternate screen storage, and per row content stamps.
+- `src/cell.rs`: 16-byte cells, colors, combining marks, and the packed scrollback.
+- `src/grid.rs`: fixed size visible cell rows, anchored scrollback view, alternate screen storage, and per row content stamps.
 - `src/keys.rs`: SDL keycode encoding for xterm modifiers and Kitty keyboard protocol flag 1.
-- `src/render.rs`: SDL2 window, HiDPI-aware OpenGL drawing, FreeType glyph atlas with dynamic cell metrics, and IME cursor rect updates.
+- `src/fonts.rs`: font lookup with fontconfig, fallback fonts, cell metrics, and FreeType rasterization.
+- `src/render.rs`: SDL2 window, HiDPI-aware OpenGL drawing, glyph atlas, and IME cursor rect updates.
 - `src/main.rs`: event-driven window loop, wake pipe + SDL wake events for zero-polling idle, and drawing of the newest published frame.
 
 The I/O thread parses PTY output. The window thread owns the OpenGL context. Synchronized output mode 2026 delays frame publication until the mode is disabled, for at most one second. Only the newest frame is kept, so a slow window never holds up the parser.
 
 ## Build and run
 
-Install Rust (1.88+), SDL2, OpenGL, and FreeType development libraries. Linux also needs EGL. On Debian or Ubuntu:
+Install Rust (1.88+), SDL2, OpenGL, FreeType, and fontconfig development libraries. Linux also needs EGL. On Debian or Ubuntu:
 
 ```sh
-sudo apt install build-essential libsdl2-dev libgl-dev libegl-dev libfreetype-dev fonts-noto-core
+sudo apt install build-essential libsdl2-dev libgl-dev libegl-dev libfreetype-dev libfontconfig-dev fonts-noto-core
 cargo run --locked
 ```
 
-On macOS, install SDL2 and FreeType with Homebrew, then run `cargo build` and `cargo run`. The default font is Noto Sans Mono on Linux and Menlo on macOS. Set `KITANITTY_FONT` to another font file if needed. A graphical session is required. `SHELL` selects the launched shell; the child receives `TERM=xterm-256color` and `COLORTERM=truecolor`.
+On macOS, install SDL2, FreeType and fontconfig with Homebrew, then run `cargo build` and `cargo run`. The default font is Noto Sans Mono on Linux, or the monospace font of the system if that is missing, and Menlo on macOS. A graphical session is required. `SHELL` selects the launched shell; the child receives `TERM=xterm-256color` and `COLORTERM=truecolor`.
 
 Run checks with:
 

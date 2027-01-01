@@ -14,7 +14,7 @@ use std::{
 pub const SUBPIXEL: f32 = 4.;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Quad {
     /// Position and size in pixels times SUBPIXEL.
     pub x: i16,
@@ -55,20 +55,23 @@ impl Quad {
             kind,
         }
     }
-    #[inline(always)]
-    pub fn glyph(
-        x: f32,
-        y: f32,
-        size: (f32, f32),
-        uv: (i16, i16),
-        slant: u8,
-        rgb: [u8; 3],
-    ) -> Self {
+    fn glyph(left: i32, top: i32, size: (i32, i32), uv: (i32, i32)) -> Self {
+        let (w, h) = (size.0 as f32, size.1 as f32);
         Self {
-            u: uv.0,
-            v: uv.1,
-            ..Self::shape(x, y, size.0, size.1, rgb, slant)
+            u: uv.0 as i16,
+            v: uv.1 as i16,
+            ..Self::shape(left as f32, top as f32, w, h, [0; 3], 0)
         }
+    }
+    /// The fields as little-endian words.
+    fn words(self) -> [u64; 2] {
+        // SAFETY: `Quad` is `repr(C)`, 16 bytes of integers without padding.
+        unsafe { std::mem::transmute::<Self, [u64; 2]>(self) }.map(u64::from_le)
+    }
+    #[inline(always)]
+    fn from_words(words: [u64; 2]) -> Self {
+        // SAFETY: as above, and every bit pattern is valid.
+        unsafe { std::mem::transmute::<[u64; 2], Self>(words.map(u64::to_le)) }
     }
     /// How far italics lean at the top of a glyph of height `h`.
     pub fn slant(h: f32) -> u8 {
@@ -102,6 +105,57 @@ impl Quad {
         })
     }
 }
+/// A glyph ready to be placed: a `Quad` relative to the pen position, as two words. They stay in
+/// registers, because assembling a quad from its fields in memory stalls on store forwarding.
+#[derive(Clone, Copy, Default)]
+pub struct Glyph {
+    /// Position and size.
+    place: u64,
+    /// Atlas position, state in place of the color, and the slant for italics.
+    look: u64,
+}
+const BLANK: u64 = 1 << 32;
+const VISIBLE: u64 = 2 << 32;
+impl Glyph {
+    pub const BLANK: Self = Self {
+        place: 0,
+        look: BLANK,
+    };
+    pub fn new(left: i32, top: i32, size: (i32, i32), uv: (i32, i32)) -> Self {
+        let mut quad = Quad::glyph(left, top, size, uv);
+        quad.kind = Quad::slant(size.1 as f32);
+        let [place, look] = quad.words();
+        Self {
+            place,
+            look: look | VISIBLE,
+        }
+    }
+    /// False for the default value, which stands for a glyph that was not loaded yet.
+    #[inline(always)]
+    pub fn known(self) -> bool {
+        self.look != 0
+    }
+    #[inline(always)]
+    pub fn visible(self) -> bool {
+        self.look & VISIBLE != 0
+    }
+    /// The quad for a pen at `x`, `y`, in the unit of quads.
+    #[inline(always)]
+    pub fn at(self, x: i32, y: i32, italic: bool, rgb: u32) -> Quad {
+        let x = (self.place as u32).wrapping_add(x as u32) & 0xffff;
+        let y = ((self.place >> 16) as u32).wrapping_add(y as u32) << 16;
+        let slant = if italic { self.look >> 56 << 56 } else { 0 };
+        let place = self.place >> 32 << 32 | u64::from(x | y);
+        let look = self.look & 0xffff_ffff | u64::from(rgb) << 32 | slant;
+        Quad::from_words([place, look])
+    }
+}
+/// Color as `Glyph::at` takes it.
+#[inline(always)]
+pub fn pack_rgb([r, g, b]: [u8; 3]) -> u32 {
+    u32::from_le_bytes([r, g, b, 0])
+}
+
 /// Append without going through the stack: that stalls on store forwarding.
 #[inline(always)]
 pub fn push(quads: &mut Vec<Quad>, quad: Quad) {
@@ -459,7 +513,7 @@ mod tests {
         assert_eq!(corners(right), [(0, 0), (40, 40), (40, 40), (0, 80)]);
         let left = Quad::shape(0., 0., 10., 20., rgb, TRIANGLE_LEFT);
         assert_eq!(corners(left), [(0, 40), (40, 0), (40, 80), (0, 40)]);
-        let glyph = Quad::glyph(1., 2., (7., 10.), (100, 200), Quad::slant(10.), rgb);
+        let glyph = Glyph::new(-1, -8, (7, 10), (100, 200)).at(8, 40, true, pack_rgb(rgb));
         assert_eq!(corners(glyph), [(11, 8), (39, 8), (32, 48), (4, 48)]);
         let v = glyph.vertices()[2];
         assert_eq!((v.u, v.v, v.rgba), (107, 210, [1, 2, 3, 255]));

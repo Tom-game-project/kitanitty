@@ -168,37 +168,19 @@ fn decode_chunks(
     Some((out, opaque.into_inner()))
 }
 
-/// Decode base64 raw pixels straight to RGBA, in parallel for large images.
-pub fn decode_base64_pixels(b64: &[u8], w: usize, h: usize, rgb: bool) -> Option<(Vec<u8>, bool)> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    let channels = if rgb { 3 } else { 4 };
-    let raw_len = size(w, h)? / 4 * channels;
-    if b64.len() != raw_len.div_ceil(3) * 4 {
-        return None;
-    }
-    decode_chunks(w * h, rgb, |first, dst| {
-        let len = dst.len() / 4 * channels;
-        let start = first * channels / 3 * 4;
-        let src = &b64[start..start + len.div_ceil(3) * 4];
-        if !rgb && len % 3 == 0 {
-            return STANDARD.decode_slice(src, dst) == Ok(len);
-        }
-        // The decoder may need room for the padding of the last quantum.
-        let mut tmp = [0u8; CHUNK_PIXELS * 4 + 3];
-        let ok = STANDARD.decode_slice(src, &mut tmp) == Ok(len);
-        if rgb {
-            expand_rgb(&tmp[..len], dst);
-        } else {
-            dst.copy_from_slice(&tmp[..len]);
-        }
-        ok
-    })
+/// Expand RGB to RGBA, in parallel for large images.
+pub fn expand_pixels(raw: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
+    let (pixels, _) = decode_chunks(w * h, true, |first, dst| {
+        let src = &raw[first * 3..][..dst.len() / 4 * 3];
+        expand_rgb(src, dst);
+        true
+    })?;
+    Some(pixels)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{Engine, engine::general_purpose::STANDARD};
 
     fn noise(len: usize) -> Vec<u8> {
         let mut x = 0x9e37_79b9u32;
@@ -216,23 +198,6 @@ mod tests {
         raw.chunks(3)
             .flat_map(|p| [p[0], p[1], p[2], 255])
             .collect()
-    }
-
-    #[test]
-    fn parallel_base64_matches_reference() {
-        for (w, h) in [(1, 1), (2, 1), (5, 1), (127, 129), (1023, 65), (640, 480)] {
-            for rgb in [true, false] {
-                let raw = noise(w * h * if rgb { 3 } else { 4 });
-                let b64 = STANDARD.encode(&raw);
-                let (px, opaque) = decode_base64_pixels(b64.as_bytes(), w, h, rgb).unwrap();
-                assert!(px == rgba(&raw, rgb), "{w}x{h} rgb={rgb}");
-                assert_eq!(opaque, px.chunks(4).all(|p| p[3] == 255));
-                assert!(decode_base64_pixels(&b64.as_bytes()[1..], w, h, rgb).is_none());
-                let mut bad = b64.into_bytes();
-                *bad.last_mut().unwrap() = b'!';
-                assert!(decode_base64_pixels(&bad, w, h, rgb).is_none());
-            }
-        }
     }
 
     #[test]

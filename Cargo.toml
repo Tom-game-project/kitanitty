@@ -13,6 +13,7 @@ arrayvec = "=0.7.8"
 base64 = "0.22"
 png = "0.18"
 flate2 = "1"
+simd-adler32 = "0.3"
 
 [profile.release]
 lto = "thin"

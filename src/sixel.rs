@@ -93,6 +93,22 @@ fn decode_band_slice(
     w: usize,
     band_rows: usize,
     palette: &[[u8; 4]; 256],
+    col: [u8; 4],
+) -> Option<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if band_rows >= 6 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has the feature.
+        return unsafe { decode_band_avx2(s, pixels, w, palette, col) };
+    }
+    decode_band(s, pixels, w, band_rows, palette, col)
+}
+
+fn decode_band(
+    s: &[u8],
+    pixels: &mut [[u8; 4]],
+    w: usize,
+    band_rows: usize,
+    palette: &[[u8; 4]; 256],
     mut col: [u8; 4],
 ) -> Option<(usize, usize)> {
     let mut x = 0usize;
@@ -272,6 +288,122 @@ fn decode_band_slice(
                 if x > max_w {
                     max_w = x;
                 }
+            }
+            b'#' => {
+                let idx = parse_num(s, &mut i)? & 255;
+                col = palette[idx];
+            }
+            b'$' => x = 0,
+            _ => {}
+        }
+    }
+    Some((max_w, work))
+}
+
+/// `decode_band` for six rows. Dithered pictures consist of short runs of unpredictable
+/// sixels, so this looks at eight of them at once instead of branching on every bit.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn decode_band_avx2(
+    s: &[u8],
+    pixels: &mut [[u8; 4]],
+    w: usize,
+    palette: &[[u8; 4]; 256],
+    mut col: [u8; 4],
+) -> Option<(usize, usize)> {
+    use std::arch::x86_64::*;
+    /// Runs are mostly short. Two overlapping writes cover any length between one and two
+    /// registers.
+    #[target_feature(enable = "avx2")]
+    fn fill(to: &mut [[u8; 4]], col: [u8; 4]) {
+        let color = _mm256_set1_epi32(i32::from_ne_bytes(col));
+        let n = to.len();
+        let start = to.as_mut_ptr();
+        // SAFETY: every write ends within the `n` pixels.
+        unsafe {
+            if n >= 8 {
+                let mut at = 0;
+                while at + 8 <= n {
+                    _mm256_storeu_si256(start.add(at).cast(), color);
+                    at += 8;
+                }
+                _mm256_storeu_si256(start.add(n - 8).cast(), color);
+            } else if n >= 4 {
+                let color = _mm256_castsi256_si128(color);
+                _mm_storeu_si128(start.cast(), color);
+                _mm_storeu_si128(start.add(n - 4).cast(), color);
+            } else {
+                to.iter_mut().for_each(|px| *px = col);
+            }
+        }
+    }
+    let pixels = &mut pixels[..w * 6];
+    let (mut x, mut max_w, mut work, mut i) = (0usize, 0usize, 0usize, 0usize);
+    while i < s.len() {
+        let b = s[i];
+        if b.wrapping_sub(63) <= 63 {
+            if x + 8 <= w && i + 8 <= s.len() {
+                // SAFETY: eight more characters, and eight more pixels in each of the six rows.
+                unsafe {
+                    let text = _mm_loadl_epi64(s.as_ptr().add(i).cast());
+                    let bits = _mm_sub_epi8(text, _mm_set1_epi8(63));
+                    let is_data = _mm_cmpeq_epi8(_mm_min_epu8(bits, _mm_set1_epi8(63)), bits);
+                    let n = (_mm_movemask_epi8(is_data) as u8).trailing_ones() as usize;
+                    // Only the sixels before the first other character.
+                    let keep = _mm_cvtsi64_si128((u64::MAX >> (64 - 8 * n)) as i64);
+                    let bits = _mm256_cvtepu8_epi32(_mm_and_si128(bits, keep));
+                    let color = _mm256_castsi256_ps(_mm256_set1_epi32(i32::from_ne_bytes(col)));
+                    let mut row = pixels.as_mut_ptr().add(x).cast::<f32>();
+                    // Moves the bit of each row to the sign, which selects the color.
+                    let mut select = _mm256_slli_epi32::<31>(bits);
+                    let mut left = bits;
+                    for _ in 0..6 {
+                        let old = _mm256_loadu_ps(row);
+                        let new = _mm256_blendv_ps(old, color, _mm256_castsi256_ps(select));
+                        _mm256_storeu_ps(row, new);
+                        row = row.wrapping_add(w);
+                        left = _mm256_srli_epi32::<1>(left);
+                        select = _mm256_slli_epi32::<31>(left);
+                    }
+                    (x, i, work) = (x + n, i + n, work + n);
+                }
+            } else {
+                if x >= w {
+                    return None;
+                }
+                let bits = b - 63;
+                for y in 0..6 {
+                    if bits >> y & 1 != 0 {
+                        pixels[y * w + x] = col;
+                    }
+                }
+                (x, i, work) = (x + 1, i + 1, work + 1);
+            }
+            max_w = max_w.max(x);
+            continue;
+        }
+        i += 1;
+        match b {
+            b'!' => {
+                let count = parse_num(s, &mut i)?.max(1);
+                let ch = *s.get(i)?;
+                i += 1;
+                if ch.wrapping_sub(63) > 63 {
+                    continue;
+                }
+                work += count;
+                let end = x + count;
+                if end > w {
+                    return None;
+                }
+                let mut bits = ch - 63;
+                while bits != 0 {
+                    let y = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    fill(&mut pixels[y * w + x..y * w + end], col);
+                }
+                x = end;
+                max_w = max_w.max(x);
             }
             b'#' => {
                 let idx = parse_num(s, &mut i)? & 255;
@@ -973,6 +1105,54 @@ mod tests {
         }
         stream.draw(&mut g, data);
         g
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn vectors_and_plain_code_agree() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 0x9e37_79b9u32;
+        let mut random = |below: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 12) % below
+        };
+        let mut palette = [[0; 4]; 256];
+        for (i, color) in palette.iter_mut().enumerate() {
+            *color = [i as u8, (i * 7) as u8, (i * 31) as u8, 255];
+        }
+        let (mut good, mut bad) = (0, 0);
+        for _ in 0..4000 {
+            let w = 1 + random(60) as usize;
+            let mut s = Vec::new();
+            for _ in 0..random(12) {
+                match random(8) {
+                    0 => s.extend(format!("#{}", random(300)).bytes()),
+                    1 | 2 => s.push(b'$'),
+                    3 | 4 => {
+                        let ch = 62 + random(66) as u8;
+                        s.extend(format!("!{}", random(w as u32 / 2 + 2)).bytes());
+                        s.push(ch);
+                    }
+                    5 => s.push(random(256) as u8),
+                    _ => (0..random(20)).for_each(|_| s.push(63 + random(64) as u8)),
+                }
+            }
+            let mut plain = vec![[1, 2, 3, 4]; w * 6 + 5];
+            let mut vectors = plain.clone();
+            let expected = decode_band(&s, &mut plain, w, 6, &palette, [9; 4]);
+            // SAFETY: the processor has the feature.
+            let result = unsafe { decode_band_avx2(&s, &mut vectors, w, &palette, [9; 4]) };
+            assert_eq!(result, expected, "{w} {:?}", s.escape_ascii().to_string());
+            if expected.is_some() {
+                assert!(plain == vectors, "{w} {:?}", s.escape_ascii().to_string());
+                good += 1;
+            } else {
+                bad += 1;
+            }
+        }
+        assert!(good > 1000 && bad > 100, "{good} {bad}");
     }
 
     /// More bands than declared rows used to index past the image, and the unwinding
